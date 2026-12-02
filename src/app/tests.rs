@@ -1,0 +1,768 @@
+//! End-to-end UI tests: real pointer/keyboard events through egui, no window needed.
+
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, Vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use jiff::civil::Date;
+
+use super::App;
+use crate::model::{BLUE, BROWN, Data, GRAY, Loc, PURPLE, YELLOW};
+use crate::storage::Loaded;
+use crate::widgets::COL_W;
+
+fn date(s: &str) -> Date {
+    s.parse().unwrap()
+}
+
+/// Pool: 咖啡(1) 体检(2); 12-02 (= "today"): 周会(3) 健身(4).
+/// Shows 14 days from 11-30 (wider than the 1700 px window, so it can scroll).
+fn harness() -> Harness<'static, App> {
+    build(|_| {}, |_| {})
+}
+
+fn harness_with(customize: impl FnOnce(&mut Data)) -> Harness<'static, App> {
+    build(customize, |_| {})
+}
+
+fn build(customize: impl FnOnce(&mut Data), customize_app: impl FnOnce(&mut App)) -> Harness<'static, App> {
+    let mut data = Data::default();
+    data.add_card(Loc::Pool, "咖啡".into());
+    data.add_card(Loc::Pool, "体检".into());
+    data.add_card(Loc::Day(date("2026-12-02")), "周会".into());
+    data.add_card(Loc::Day(date("2026-12-02")), "健身".into());
+    customize(&mut data);
+    let loaded = Loaded {
+        data,
+        message: None,
+        save_blocked: true, // never touch the disk in tests
+    };
+    let mut app = App::with_data(loaded, std::env::temp_dir().join("wf_unused.json"));
+    app.start = date("2026-11-30");
+    app.today_override = Some(date("2026-12-02"));
+    app.data.settings.num_days = 14;
+    customize_app(&mut app);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1700.0, 900.0))
+        // The date-picker icon comes from a system emoji font, which the
+        // headless context doesn't have; draw a box instead of panicking.
+        .allow_missing_glyphs()
+        .with_context_setup(|ctx| {
+            crate::setup_fonts(ctx);
+            crate::setup_style(ctx);
+        })
+        .build_ui_state(|ui, app: &mut App| app.show(ui), app);
+    h.run_ok();
+    h
+}
+
+fn center_of(h: &Harness<'_, App>, label: &str) -> Pos2 {
+    h.get_by_label(label).rect().center()
+}
+
+/// Somewhere neutral to click (the pool's heading).
+fn elsewhere(h: &Harness<'_, App>) -> Pos2 {
+    center_of(h, "卡片栏")
+}
+
+/// A point inside the column of `day_label` (e.g. "12月3日"), below its header.
+fn in_column(h: &Harness<'_, App>, day_label: &str) -> Pos2 {
+    center_of(h, day_label) + Vec2::new(0.0, 150.0)
+}
+
+fn steps(h: &mut Harness<'_, App>, n: usize) {
+    for _ in 0..n {
+        h.step();
+    }
+}
+
+/// Press at `from`, move in steps to `to`. Returns without releasing.
+fn drag_to(h: &mut Harness<'_, App>, from: Pos2, to: Pos2) {
+    h.hover_at(from);
+    h.step();
+    h.drag_at(from);
+    h.step();
+    for i in 1..=12 {
+        h.hover_at(from.lerp(to, i as f32 / 12.0));
+        h.step();
+    }
+}
+
+/// Release the button at `at`, with `modifiers` held down (e.g. Ctrl) since the frame before.
+fn release(h: &mut Harness<'_, App>, at: Pos2, modifiers: Modifiers) {
+    if modifiers != Modifiers::NONE {
+        h.event(Event::ModifiersChanged(modifiers));
+        h.step();
+    }
+    h.event(Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers,
+    });
+    steps(h, 2);
+    if modifiers != Modifiers::NONE {
+        h.event(Event::ModifiersChanged(Modifiers::NONE));
+        h.step();
+    }
+}
+
+fn drag_and_drop(h: &mut Harness<'_, App>, from: Pos2, to: Pos2) {
+    drag_to(h, from, to);
+    release(h, to, Modifiers::NONE);
+}
+
+/// Press and release at a position (a plain left click).
+fn click_at(h: &mut Harness<'_, App>, pos: Pos2) {
+    h.hover_at(pos);
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    steps(h, 2);
+}
+
+fn ctrl(h: &mut Harness<'_, App>, key: Key) {
+    h.key_press_modifiers(Modifiers::COMMAND, key);
+    steps(h, 2);
+}
+
+fn ids_on(h: &Harness<'_, App>, d: &str) -> Vec<u64> {
+    h.state().data.list(Loc::Day(date(d))).iter().map(|c| c.id).collect()
+}
+
+fn pool_ids(h: &Harness<'_, App>) -> Vec<u64> {
+    h.state().data.pool.iter().map(|c| c.id).collect()
+}
+
+fn note_editors(h: &Harness<'_, App>) -> usize {
+    h.query_all_by_role(Role::MultilineTextInput).count()
+}
+
+/// The 备注 button in the header of the column titled `day_label`.
+fn note_button(h: &Harness<'_, App>, day_label: &str) -> Rect {
+    let day = h.get_by_label(day_label).rect();
+    h.get_all_by_role_and_label(Role::Button, "备注")
+        .map(|n| n.rect())
+        .find(|r| {
+            r.left() > day.left()
+                && r.right() <= day.left() + COL_W + 0.5
+                && (r.center().y - day.center().y).abs() < 15.0
+        })
+        .expect("备注 button in this column's header")
+}
+
+fn wheel_down(h: &mut Harness<'_, App>, at: Pos2) {
+    h.hover_at(at);
+    h.step();
+    h.event(Event::MouseWheel {
+        unit: eframe::egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, -3.0),
+        phase: eframe::egui::TouchPhase::Move,
+        source: eframe::egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    steps(h, 40);
+}
+
+// ----- drag & drop ---------------------------------------------------------------
+
+#[test]
+fn drag_pool_card_onto_date() {
+    let mut h = harness();
+    let (from, to) = (center_of(&h, "咖啡"), in_column(&h, "12月3日"));
+    drag_to(&mut h, from, to);
+    assert_eq!(h.state().dragging, Some(1), "drag should have started");
+    release(&mut h, to, Modifiers::NONE);
+    assert_eq!(h.state().dragging, None);
+    assert_eq!(ids_on(&h, "2026-12-03"), vec![1]);
+    assert_eq!(pool_ids(&h), vec![2]);
+    // Moving a card from the pool onto a date keeps its color (no rule applied).
+    assert_eq!(h.state().data.card(1).unwrap().color, GRAY);
+}
+
+#[test]
+fn drag_reorders_within_a_date() {
+    let mut h = harness();
+    let from = center_of(&h, "健身");
+    let to = h.get_by_label("周会").rect().left_top() + Vec2::new(40.0, 2.0);
+    drag_and_drop(&mut h, from, to);
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![4, 3]);
+}
+
+#[test]
+fn drag_date_card_back_to_pool() {
+    let mut h = harness();
+    let from = center_of(&h, "周会");
+    // Left half of 咖啡 -> goes before it.
+    let to = h.get_by_label("咖啡").rect().left_center() + Vec2::new(4.0, 0.0);
+    drag_and_drop(&mut h, from, to);
+    assert_eq!(pool_ids(&h), vec![3, 1, 2]);
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![4]);
+}
+
+#[test]
+fn escape_cancels_drag() {
+    let mut h = harness();
+    let (from, to) = (center_of(&h, "咖啡"), in_column(&h, "12月4日"));
+    drag_to(&mut h, from, to);
+    h.key_press(Key::Escape);
+    h.step();
+    release(&mut h, to, Modifiers::NONE);
+    assert!(ids_on(&h, "2026-12-04").is_empty());
+    assert_eq!(pool_ids(&h), vec![1, 2]);
+}
+
+#[test]
+fn ctrl_drag_copies() {
+    let mut h = harness();
+    let (from, to) = (center_of(&h, "咖啡"), in_column(&h, "12月3日"));
+    drag_to(&mut h, from, to);
+    release(&mut h, to, Modifiers::COMMAND);
+    assert_eq!(pool_ids(&h), vec![1, 2], "original stays in the pool");
+    assert_eq!(ids_on(&h, "2026-12-03"), vec![5]);
+    assert_eq!(h.state().data.card(5).unwrap().title, "咖啡");
+}
+
+#[test]
+fn hovering_next_week_while_dragging_turns_the_page() {
+    let mut h = harness();
+    let from = center_of(&h, "咖啡");
+    let next = center_of(&h, "下一周 ›");
+    drag_to(&mut h, from, next);
+    steps(&mut h, 3); // 0.75 s of hovering (step = 0.25 s)
+    assert_eq!(h.state().start, date("2026-12-07"));
+    h.step(); // the page turned at the end of the last frame; lay out the new one
+    // Now drop it on a day of the new page.
+    let to = in_column(&h, "12月9日");
+    for i in 1..=6 {
+        h.hover_at(next.lerp(to, i as f32 / 6.0));
+        h.step();
+    }
+    release(&mut h, to, Modifiers::NONE);
+    assert_eq!(h.state().start, date("2026-12-07"), "no further paging");
+    assert_eq!(ids_on(&h, "2026-12-09"), vec![1]);
+}
+
+// ----- editor, context menu ---------------------------------------------------------
+
+#[test]
+fn click_opens_editor() {
+    let mut h = harness();
+    h.get_by_label("体检").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().editing, Some(2));
+    steps(&mut h, 2);
+    h.get_by_label("已完成").click();
+    h.step();
+    assert!(h.state().data.card(2).unwrap().done);
+}
+
+#[test]
+fn context_menu_moves_card_to_tomorrow() {
+    let mut h = harness();
+    h.get_by_label("咖啡").click_secondary();
+    steps(&mut h, 2);
+    h.get_by_label("移动到").hover();
+    steps(&mut h, 3);
+    h.get_by_label_contains("明天").click();
+    steps(&mut h, 2);
+    assert_eq!(ids_on(&h, "2026-12-03"), vec![1]);
+}
+
+#[test]
+fn pick_date_dialog_moves_card() {
+    let mut h = harness();
+    h.state_mut().apply_actions(vec![crate::widgets::Action::PickDate(1)]);
+    steps(&mut h, 2);
+    assert_eq!(h.state().move_dialog, Some((1, date("2026-12-02"))));
+    // (The calendar popup itself is egui_extras'; set the chosen date directly.)
+    h.state_mut().move_dialog = Some((1, date("2027-01-05")));
+    steps(&mut h, 2);
+    h.get_by_role_and_label(Role::Button, "移动").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().move_dialog, None);
+    assert_eq!(ids_on(&h, "2027-01-05"), vec![1]);
+}
+
+// ----- undo / redo ----------------------------------------------------------------
+
+#[test]
+fn undo_and_redo_a_drag() {
+    let mut h = harness();
+    let (from, to) = (center_of(&h, "咖啡"), in_column(&h, "12月3日"));
+    drag_and_drop(&mut h, from, to);
+    assert_eq!(ids_on(&h, "2026-12-03"), vec![1]);
+
+    ctrl(&mut h, Key::Z);
+    assert_eq!(pool_ids(&h), vec![1, 2]);
+    assert!(ids_on(&h, "2026-12-03").is_empty());
+
+    ctrl(&mut h, Key::Y);
+    assert_eq!(ids_on(&h, "2026-12-03"), vec![1]);
+}
+
+#[test]
+fn undo_restores_a_deleted_card() {
+    let mut h = harness();
+    h.state_mut().apply_actions(vec![crate::widgets::Action::Delete(3)]);
+    h.step();
+    assert!(h.state().data.card(3).is_none());
+    h.get_by_role_and_label(Role::Button, "撤销").click();
+    steps(&mut h, 2);
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![3, 4]);
+}
+
+#[test]
+fn typing_a_note_is_one_undo_step() {
+    let mut h = harness();
+    let button = note_button(&h, "12月3日");
+    click_at(&mut h, button.center());
+    for s in ["开", "会"] {
+        h.event(Event::Text(s.into()));
+        steps(&mut h, 1);
+    }
+    assert_eq!(h.state().data.days[&date("2026-12-03")].note, "开会");
+    let away = elsewhere(&h);
+    click_at(&mut h, away); // unfocus: Ctrl+Z inside a text field is the field's own undo
+    ctrl(&mut h, Key::Z);
+    assert_eq!(h.state().data.list(Loc::Day(date("2026-12-03"))).len(), 0);
+    assert!(h.state().data.days.get(&date("2026-12-03")).is_none_or(|d| d.note.is_empty()));
+    assert!(!h.state().history.can_undo());
+}
+
+// ----- notes ----------------------------------------------------------------------
+
+#[test]
+fn existing_note_is_shown_and_empty_ones_are_not() {
+    let h = harness_with(|d| {
+        d.days.entry(date("2026-12-01")).or_default().note = "交周报".into();
+    });
+    assert_eq!(note_editors(&h), 1, "only the day with a note has a note box");
+    assert!(h.query_all_by_value("交周报").next().is_some());
+}
+
+#[test]
+fn note_button_opens_focused_editor() {
+    let mut h = harness();
+    assert_eq!(note_editors(&h), 0);
+    let button = note_button(&h, "12月3日");
+    click_at(&mut h, button.center());
+    assert_eq!(note_editors(&h), 1);
+    h.event(Event::Text("开会".into()));
+    h.step();
+    assert_eq!(h.state().data.days[&date("2026-12-03")].note, "开会");
+    let away = elsewhere(&h);
+    click_at(&mut h, away);
+    assert_eq!(note_editors(&h), 1, "non-empty note stays visible");
+}
+
+#[test]
+fn empty_note_hides_again_when_unfocused() {
+    let mut h = harness();
+    let button = note_button(&h, "12月4日");
+    click_at(&mut h, button.center());
+    assert_eq!(note_editors(&h), 1);
+    let away = elsewhere(&h);
+    click_at(&mut h, away);
+    assert_eq!(note_editors(&h), 0);
+    assert_eq!(h.state().note_open, None);
+}
+
+#[test]
+fn note_box_height_follows_text() {
+    let mut h = harness_with(|d| {
+        d.days.entry(date("2026-12-01")).or_default().note = "短".into();
+        d.days.entry(date("2026-12-03")).or_default().note = "1\n2\n3\n4\n5\n6\n7".into();
+    });
+    steps(&mut h, 3); // heights settle after a frame
+    let mut heights: Vec<f32> = h
+        .query_all_by_role(Role::MultilineTextInput)
+        .map(|n| n.rect().height())
+        .collect();
+    heights.sort_by(f32::total_cmp);
+    assert_eq!(heights.len(), 2);
+    assert!(heights[0] < 30.0, "one-line note is one line tall: {heights:?}");
+    assert!(heights[1] > heights[0] * 2.0, "long note is taller: {heights:?}");
+}
+
+// ----- overdue, search, export, navigation -------------------------------------------------
+
+#[test]
+fn overdue_cards_roll_over_to_today() {
+    let mut h = harness_with(|d| {
+        let done = d.add_card(Loc::Day(date("2026-11-30")), "已做完".into());
+        d.card_mut(done).unwrap().done = true;
+        d.add_card(Loc::Day(date("2026-12-01")), "没做完".into()); // id 6
+    });
+    h.get_by_label_contains("逾期 1 张").click();
+    steps(&mut h, 2);
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![3, 4, 6]);
+    assert!(ids_on(&h, "2026-12-01").is_empty());
+    assert_eq!(ids_on(&h, "2026-11-30"), vec![5], "done card stays");
+    assert!(
+        h.query_by_role_and_label(Role::Button, "逾期 1 张 → 移到今天").is_none(),
+        "button gone"
+    );
+    assert!(h.state().status.contains("1 张逾期"));
+}
+
+#[test]
+fn export_copies_markdown() {
+    let mut h = harness();
+    h.get_by_label("导出").click();
+    steps(&mut h, 2);
+    h.get_by_label_contains("复制本周").click();
+    steps(&mut h, 2);
+    assert!(h.state().status.contains("已复制"), "{}", h.state().status);
+}
+
+#[test]
+fn scrolls_to_today_on_open() {
+    // Today is the 13th column: off-screen unless the view scrolls to it.
+    let h = build(|_| {}, |app| app.today_override = Some(date("2026-12-12")));
+    let r = h.get_by_label("12月12日").rect();
+    assert!(r.left() >= 0.0 && r.right() <= 1700.0, "today visible: {r:?}");
+}
+
+#[test]
+fn wheel_scrolls_dates_sideways() {
+    let mut h = harness();
+    let before = h.get_by_label("12月5日").rect().left();
+    let at = in_column(&h, "12月3日");
+    wheel_down(&mut h, at);
+    let after = h.get_by_label("12月5日").rect().left();
+    assert!(after < before - 100.0, "dates should move left: {before} -> {after}");
+}
+
+#[test]
+fn wheel_over_card_pool_is_untouched() {
+    let mut h = harness();
+    let before = h.get_by_label("12月5日").rect().left();
+    let at = center_of(&h, "咖啡");
+    wheel_down(&mut h, at);
+    assert_eq!(h.get_by_label("12月5日").rect().left(), before);
+}
+
+#[test]
+fn header_fits_in_column() {
+    // Worst case: today's column, two-digit day, two-digit counts.
+    // Header = 12月12日 今天 | 12/12 [备注] [+].
+    let mut h = harness_with(|d| {
+        for i in 0..12 {
+            let id = d.add_card(Loc::Day(date("2026-12-12")), format!("任务{i}"));
+            d.card_mut(id).unwrap().done = true;
+        }
+    });
+    h.state_mut().start = date("2026-12-08");
+    h.state_mut().today_override = Some(date("2026-12-12"));
+    h.run_ok();
+
+    let day = h.get_by_label("12月12日").rect();
+    let in_header = |r: &Rect| r.left() > day.left() && (r.center().y - day.center().y).abs() < 15.0;
+    // (The toolbar also has a 今天 button; take the tag inside the column header.)
+    let today_tag = h
+        .get_all_by_role_and_label(Role::Label, "今天")
+        .map(|n| n.rect())
+        .find(in_header)
+        .expect("今天 tag in the header");
+    let count = h.get_by_label("12/12").rect();
+    let note = note_button(&h, "12月12日");
+    let plus = h
+        .get_all_by_role_and_label(Role::Button, "+")
+        .map(|n| n.rect())
+        .find(|r| in_header(r) && r.left() >= note.left())
+        .expect("+ button next to 备注");
+    let all = format!("day={day:?} 今天={today_tag:?} count={count:?} 备注={note:?} +={plus:?}");
+    assert!(today_tag.right() <= count.left(), "今天 overlaps the count: {all}");
+    assert!(count.right() <= note.left(), "count overlaps 备注: {all}");
+    assert!(note.right() <= plus.left(), "备注 overlaps +: {all}");
+    assert!(plus.right() <= day.left() + COL_W + 0.5, "+ sticks out of the column: {all}");
+}
+
+// ----- colors ---------------------------------------------------------------------
+
+/// The + button in the header of the column titled `day_label`.
+fn plus_button(h: &Harness<'_, App>, day_label: &str) -> Rect {
+    let day = h.get_by_label(day_label).rect();
+    h.get_all_by_role_and_label(Role::Button, "+")
+        .map(|n| n.rect())
+        .find(|r| {
+            r.left() > day.left()
+                && r.right() <= day.left() + COL_W + 0.5
+                && (r.center().y - day.center().y).abs() < 15.0
+        })
+        .expect("+ button in this column's header")
+}
+
+/// Click a column's + and return the new card's color (closes the editor again).
+fn new_card_color_on(h: &mut Harness<'_, App>, day_label: &str) -> crate::model::Rgb {
+    let plus = plus_button(h, day_label);
+    click_at(h, plus.center());
+    let id = h.state().editing.expect("editor opened for the new card");
+    let color = h.state().data.card(id).unwrap().color;
+    h.state_mut().editing = None;
+    steps(h, 2);
+    color
+}
+
+#[test]
+fn new_cards_follow_the_color_rules() {
+    let mut h = harness(); // today = 12-02
+    assert_eq!(new_card_color_on(&mut h, "12月2日"), YELLOW, "today");
+    assert_eq!(new_card_color_on(&mut h, "12月3日"), BROWN, "tomorrow");
+    assert_eq!(new_card_color_on(&mut h, "12月4日"), BLUE, "day after tomorrow");
+    assert_eq!(new_card_color_on(&mut h, "12月5日"), BLUE, "later");
+    assert_eq!(new_card_color_on(&mut h, "12月1日"), GRAY, "past");
+
+    let new = center_of(&h, "+ 新建卡片");
+    click_at(&mut h, new);
+    let id = h.state().editing.unwrap();
+    assert_eq!(h.state().data.locate(id).unwrap().0, Loc::Pool);
+    assert_eq!(h.state().data.card(id).unwrap().color, PURPLE, "card pool");
+}
+
+#[test]
+fn editor_color_change_is_one_undo_step() {
+    let mut h = harness();
+    h.get_by_label("体检").click();
+    steps(&mut h, 3);
+    h.get_by_role_and_label(Role::Button, "棕").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().data.card(2).unwrap().color, BROWN);
+    h.get_by_role_and_label(Role::Button, "黄").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().data.card(2).unwrap().color, YELLOW);
+    ctrl(&mut h, Key::Z);
+    assert_eq!(h.state().data.card(2).unwrap().color, GRAY, "quick color changes undo together");
+}
+
+#[test]
+fn settings_window_changes_the_rules() {
+    // Opening the window reads the autostart registry entry, but the test never
+    // clicks that checkbox, so the real startup entries are not touched (writing is
+    // tested on a scratch key in `autostart::tests`).
+    let mut h = harness();
+    h.get_by_label("设置").click();
+    steps(&mut h, 3);
+    assert!(h.query_by_label("开机自动启动").is_some());
+    assert!(h.state().autostart.as_ref().is_some_and(|s| s.is_ok()));
+
+    let row = h.get_by_label("明天").rect();
+    let blue = h
+        .get_all_by_role_and_label(Role::Button, "蓝")
+        .map(|n| n.rect())
+        .find(|r| (r.center().y - row.center().y).abs() < 12.0)
+        .expect("蓝 swatch in the 明天 row");
+    click_at(&mut h, blue.center());
+    assert_eq!(h.state().data.settings.colors.tomorrow, BLUE);
+    assert!(h.state().dirty_since.is_some() || h.state().save_blocked);
+
+    h.state_mut().settings_open = false;
+    steps(&mut h, 2);
+    assert_eq!(new_card_color_on(&mut h, "12月3日"), BLUE);
+}
+
+// ----- card pool collapse ---------------------------------------------------------
+
+#[test]
+fn pool_collapses_and_still_accepts_drops() {
+    let mut h = harness();
+    h.get_by_label("▼ 收起").click();
+    steps(&mut h, 2);
+    assert!(h.state().data.settings.pool_collapsed);
+    assert!(h.query_by_label("咖啡").is_none(), "pool cards hidden");
+
+    // Drag a date card onto the collapsed bar: it goes back to the pool.
+    let from = center_of(&h, "周会");
+    let to = h.get_by_label_contains("卡片栏里有").rect().center();
+    drag_and_drop(&mut h, from, to);
+    assert_eq!(pool_ids(&h), vec![1, 2, 3]);
+
+    h.get_by_label("▲ 展开卡片栏").click();
+    steps(&mut h, 2);
+    assert!(!h.state().data.settings.pool_collapsed);
+    assert!(h.query_by_label("咖啡").is_some());
+}
+
+// ----- global search --------------------------------------------------------------
+
+/// Ctrl+F, then type into the search box.
+fn search_for(h: &mut Harness<'_, App>, text: &str) {
+    ctrl(h, Key::F);
+    h.event(Event::Text(text.into()));
+    steps(h, 2);
+    assert_eq!(h.state().search, text);
+}
+
+#[test]
+fn search_finds_notes_and_jumps_to_them() {
+    let mut h = harness_with(|d| {
+        d.days.entry(date("2026-12-20")).or_default().note = "交周报\n带电脑".into();
+    });
+    search_for(&mut h, "周报");
+    assert!(h.state().search_popup);
+    h.get_by_label_contains("交周报").click();
+    steps(&mut h, 3);
+    assert!(!h.state().search_popup, "popup closes after a jump");
+    assert_eq!(h.state().start, date("2026-12-14"), "the note's week is shown");
+    assert_eq!(h.state().note_open, Some(date("2026-12-20")));
+    assert_eq!(h.state().search, "周报", "query stays, so matches stay highlighted");
+}
+
+#[test]
+fn search_finds_cards_far_away_and_opens_them() {
+    let mut h = harness_with(|d| {
+        d.add_card(Loc::Day(date("2026-12-20")), "年会彩排".into()); // id 5, not visible
+    });
+    search_for(&mut h, "年会");
+    h.get_by_label_contains("年会彩排").click();
+    steps(&mut h, 3);
+    assert_eq!(h.state().start, date("2026-12-14"));
+    assert_eq!(h.state().editing, Some(5));
+}
+
+#[test]
+fn search_by_date_lists_that_day() {
+    let mut h = harness();
+    search_for(&mut h, "12月2日");
+    // One result row per card on that day: "周会 12月2日 周三", "健身 12月2日 周三".
+    assert_eq!(h.query_all_by_label_contains("12月2日 周三").count(), 2);
+}
+
+#[test]
+fn enter_opens_the_first_result_even_with_the_pool_collapsed() {
+    let mut h = build(|_| {}, |app| app.data.settings.pool_collapsed = true);
+    search_for(&mut h, "体检");
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    assert_eq!(h.state().editing, Some(2));
+    assert!(!h.state().data.settings.pool_collapsed, "pool opened to show the card");
+}
+
+#[test]
+fn escape_clears_and_click_outside_closes() {
+    let mut h = harness();
+    search_for(&mut h, "咖啡");
+    let away = in_column(&h, "12月6日");
+    click_at(&mut h, away);
+    assert!(!h.state().search_popup, "click outside closes the popup");
+    assert_eq!(h.state().search, "咖啡", "but keeps the query");
+
+    h.state_mut().search.clear();
+    search_for(&mut h, "x");
+    h.key_press(Key::Escape);
+    steps(&mut h, 2);
+    assert!(h.state().search.is_empty());
+}
+
+// ----- editor closes on outside click ------------------------------------------------
+
+#[test]
+fn clicking_elsewhere_closes_the_editor() {
+    let mut h = harness();
+    h.get_by_label("体检").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().editing, Some(2));
+    let empty = in_column(&h, "12月5日");
+    click_at(&mut h, empty);
+    assert_eq!(h.state().editing, None);
+}
+
+#[test]
+fn clicking_another_card_switches_the_editor() {
+    let mut h = harness();
+    h.get_by_label("体检").click();
+    steps(&mut h, 2);
+    let other = center_of(&h, "咖啡");
+    click_at(&mut h, other);
+    assert_eq!(h.state().editing, Some(1));
+    // Clicking the card being edited keeps the editor open.
+    click_at(&mut h, other);
+    assert_eq!(h.state().editing, Some(1));
+}
+
+#[test]
+fn clicks_inside_the_editor_keep_it_open() {
+    let mut h = harness();
+    h.get_by_label("体检").click();
+    steps(&mut h, 3);
+    let inside = center_of(&h, "详情");
+    click_at(&mut h, inside);
+    assert_eq!(h.state().editing, Some(2));
+    h.get_by_role_and_label(Role::Button, "绿").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().editing, Some(2));
+}
+
+// ----- date column colors ------------------------------------------------------------
+
+fn right_click_at(h: &mut Harness<'_, App>, pos: Pos2) {
+    h.hover_at(pos);
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    steps(h, 2);
+}
+
+fn day_color(h: &Harness<'_, App>, d: &str) -> Option<crate::model::Rgb> {
+    h.state().data.days.get(&date(d)).and_then(|day| day.color)
+}
+
+#[test]
+fn column_color_from_right_click_menu() {
+    let mut h = harness();
+    let at = in_column(&h, "12月3日");
+    right_click_at(&mut h, at);
+    h.get_by_role_and_label(Role::Button, "棕").click();
+    steps(&mut h, 2);
+    assert_eq!(day_color(&h, "2026-12-03"), Some(BROWN));
+    assert!(h.query_by_label("自定义颜色…").is_none(), "menu closed");
+
+    right_click_at(&mut h, at);
+    h.get_by_label("清除颜色").click();
+    steps(&mut h, 2);
+    assert_eq!(day_color(&h, "2026-12-03"), None);
+
+    ctrl(&mut h, Key::Z);
+    assert_eq!(day_color(&h, "2026-12-03"), Some(BROWN), "undoable");
+}
+
+#[test]
+fn right_click_on_a_card_still_opens_the_card_menu() {
+    let mut h = harness();
+    let card = center_of(&h, "周会");
+    right_click_at(&mut h, card);
+    assert!(h.query_by_label("移动到").is_some(), "card menu");
+    assert!(h.query_by_label("自定义颜色…").is_none(), "not the column menu");
+}
+
+#[test]
+fn custom_column_color_dialog() {
+    let mut h = harness();
+    let at = in_column(&h, "12月4日");
+    right_click_at(&mut h, at);
+    h.get_by_label("自定义颜色…").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().day_color_dialog, Some(date("2026-12-04")));
+    h.step(); // a new window's first frame is an invisible sizing pass
+    h.get_by_role_and_label(Role::Button, "粉").click();
+    steps(&mut h, 2);
+    assert_eq!(day_color(&h, "2026-12-04"), Some(crate::model::PINK));
+    assert!(h.state().day_color_dialog.is_some(), "stays open while choosing");
+    let away = in_column(&h, "12月6日");
+    click_at(&mut h, away);
+    assert_eq!(h.state().day_color_dialog, None, "closes on a click elsewhere");
+}

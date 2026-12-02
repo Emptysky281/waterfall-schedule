@@ -1,0 +1,564 @@
+//! The application: state, the per-frame `show`, and everything that changes data.
+//! The individual panels live in the child modules.
+
+mod days;
+mod editor;
+mod pool;
+mod search;
+mod settings;
+mod toolbar;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, CursorIcon, Id, Key, KeyboardShortcut, Modifiers, Order, Rect, RichText, Ui, Vec2};
+use jiff::civil::Date;
+
+use crate::dates::{self, days, monday_of};
+use crate::history::{EditKind, History};
+use crate::model::{Data, Loc, Rgb};
+use crate::storage::{self, Loaded};
+use crate::theme::ACCENT;
+use crate::widgets::{Action, COL_W, DropTarget, ViewState, paint_card};
+
+/// Hovering over 上一周/下一周 this long while dragging turns the page.
+const NAV_DWELL_SECS: f64 = 0.6;
+
+pub struct App {
+    data: Data,
+    path: PathBuf,
+    save_blocked: bool,
+    history: History,
+    /// What kind of edit happened this frame (recorded into history at the end of the frame).
+    pending_change: Option<EditKind>,
+
+    start: Date,
+    /// Tests pin "today"; the app uses the real date.
+    today_override: Option<Date>,
+    started: bool,
+
+    dragging: Option<u64>,
+    /// Rects of the 上一周 / 下一周 buttons (for paging while dragging).
+    nav_rects: [Rect; 2],
+    /// Direction and start time (egui input time) of hovering over a week button while dragging.
+    nav_dwell: Option<(i64, f64)>,
+
+    editing: Option<u64>,
+    /// Counts editor openings, to tell if a click opened (another) card this frame.
+    editor_opens: u64,
+    focus_editor: bool,
+    /// Custom color dialog for this date column.
+    day_color_dialog: Option<Date>,
+    confirm_delete: bool,
+    /// "Move to date" dialog: card id and the chosen date.
+    move_dialog: Option<(u64, Date)>,
+    quick_title: String,
+    /// Global search query (toolbar).
+    search: String,
+    search_popup: bool,
+    focus_search: bool,
+    /// Where the search box and its result popup were last drawn.
+    search_anchor: Rect,
+    search_popup_rect: Rect,
+    settings_open: bool,
+    note_open: Option<Date>,
+    focus_note: Option<Date>,
+    scroll_to: Option<Date>,
+
+    dirty_since: Option<Instant>,
+    last_backup_day: Option<Date>,
+    status: String,
+    status_error: bool,
+    close_blocked_once: bool,
+    /// 开机自启 state, read from the registry when the 设置 menu opens (None = re-read).
+    autostart: Option<Result<crate::autostart::Status, String>>,
+}
+
+impl App {
+    pub fn new(path: PathBuf) -> Self {
+        let loaded = storage::load(&path);
+        Self::with_data(loaded, path)
+    }
+
+    pub fn with_data(loaded: Loaded, path: PathBuf) -> Self {
+        let mut data = loaded.data;
+        data.settings.num_days = data.settings.num_days.clamp(1, 62);
+        let (status, status_error) = match loaded.message {
+            Some(m) => (m, true),
+            None => (String::new(), false),
+        };
+        Self {
+            history: History::new(&data),
+            data,
+            path,
+            save_blocked: loaded.save_blocked,
+            pending_change: None,
+            start: monday_of(dates::today()),
+            today_override: None,
+            started: false,
+            dragging: None,
+            nav_rects: [Rect::NOTHING; 2],
+            nav_dwell: None,
+            editing: None,
+            editor_opens: 0,
+            focus_editor: false,
+            day_color_dialog: None,
+            confirm_delete: false,
+            move_dialog: None,
+            quick_title: String::new(),
+            search: String::new(),
+            search_popup: false,
+            focus_search: false,
+            search_anchor: Rect::NOTHING,
+            search_popup_rect: Rect::NOTHING,
+            settings_open: false,
+            note_open: None,
+            focus_note: None,
+            scroll_to: None,
+            dirty_since: None,
+            last_backup_day: None,
+            status,
+            status_error,
+            close_blocked_once: false,
+            autostart: None,
+        }
+    }
+
+    fn today(&self) -> Date {
+        self.today_override.unwrap_or_else(dates::today)
+    }
+
+    /// First and last visible date.
+    fn visible_range(&self) -> (Date, Date) {
+        let last = self.start.saturating_add(days(self.data.settings.num_days - 1));
+        (self.start, last)
+    }
+
+    /// Make sure `date` is in the visible range and scroll its column into view.
+    fn reveal(&mut self, date: Date) {
+        let (first, last) = self.visible_range();
+        if date < first || date > last {
+            self.start = if self.data.settings.num_days >= 7 {
+                monday_of(date)
+            } else {
+                date
+            };
+        }
+        self.scroll_to = Some(date);
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_error = false;
+    }
+
+    fn set_error(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_error = true;
+    }
+
+    // ----- changes, undo, saving ---------------------------------------------
+
+    /// Data needs saving (but the change is not undoable, e.g. view settings).
+    fn mark_dirty(&mut self) {
+        self.dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    /// An undoable edit happened this frame.
+    fn changed(&mut self, kind: EditKind) {
+        self.pending_change = Some(match self.pending_change {
+            None => kind,
+            Some(k) if k == kind => k,
+            Some(_) => EditKind::Discrete,
+        });
+        self.mark_dirty();
+    }
+
+    fn commit_history(&mut self) {
+        if let Some(kind) = self.pending_change.take() {
+            self.history.record(&self.data, kind, Instant::now());
+        }
+    }
+
+    fn undo(&mut self) {
+        self.commit_history();
+        if self.history.undo(&mut self.data) {
+            self.after_undo_redo("已撤销");
+        }
+    }
+
+    fn redo(&mut self) {
+        self.commit_history();
+        if self.history.redo(&mut self.data) {
+            self.after_undo_redo("已重做");
+        }
+    }
+
+    fn after_undo_redo(&mut self, msg: &str) {
+        self.dragging = None;
+        self.confirm_delete = false;
+        self.mark_dirty();
+        self.set_status(msg);
+    }
+
+    fn save(&mut self) -> bool {
+        if self.save_blocked {
+            self.dirty_since = None;
+            return false;
+        }
+        let today = self.today();
+        let mut backup_error = None;
+        if self.last_backup_day != Some(today) {
+            match storage::daily_backup(&self.path, today) {
+                Ok(_) => self.last_backup_day = Some(today),
+                Err(e) => backup_error = Some(e),
+            }
+        }
+        self.data.prune();
+        match storage::save(&self.path, &self.data) {
+            Ok(()) => {
+                self.dirty_since = None;
+                let now = jiff::ZonedDateTime::now();
+                match backup_error {
+                    // Still saved, but say that the backup failed.
+                    Some(e) => self.set_error(format!("已保存，但每日备份失败：{e}")),
+                    None => self.set_status(format!("已保存 {}", now.strftime("%H:%M:%S"))),
+                }
+                true
+            }
+            Err(e) => {
+                // Retry on the next debounce tick.
+                self.dirty_since = Some(Instant::now());
+                self.set_error(format!("保存失败：{e}"));
+                false
+            }
+        }
+    }
+
+    fn autosave(&mut self, ctx: &egui::Context) {
+        const DEBOUNCE: Duration = Duration::from_millis(800);
+        let (closing, focused) = ctx.input(|i| (i.viewport().close_requested(), i.focused));
+        let Some(since) = self.dirty_since else { return };
+        // Save right away when the window loses focus (e.g. it is being minimized:
+        // a minimized window gets no frames, so a debounced save would wait until
+        // it is shown again).
+        if closing || !focused || since.elapsed() >= DEBOUNCE {
+            let ok = self.save();
+            if closing && !ok && !self.save_blocked && !self.close_blocked_once {
+                // Give the user a chance to see the error; a second close goes through.
+                self.close_blocked_once = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        } else {
+            ctx.request_repaint_after(DEBOUNCE - since.elapsed());
+        }
+    }
+
+    /// A new card, colored by the default color rules for where it is created.
+    fn new_card(&mut self, loc: Loc, title: String) -> u64 {
+        let today = self.today();
+        self.data.new_card(loc, title, today)
+    }
+
+    fn open_editor(&mut self, id: u64, focus: bool) {
+        self.editor_opens += 1;
+        self.editing = Some(id);
+        self.focus_editor = focus;
+        self.confirm_delete = false;
+    }
+
+    // ----- the frame -----------------------------------------------------------
+
+    pub fn show(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let today = self.today();
+        if !self.started {
+            self.started = true;
+            self.scroll_to = Some(today);
+        }
+        self.shortcuts(&ctx);
+        // Decided before the UI runs: did this frame's click land on the main window
+        // (not on a dialog or popup)? Used to close the card editor at the end.
+        let main_ui_click = main_ui_clicked(&ctx);
+        let editor_opens_before = self.editor_opens;
+
+        let search = self.search.trim().to_lowercase();
+        let (pointer, ctrl) = ctx.input(|i| (i.pointer.latest_pos(), i.modifiers.command));
+        let vs = ViewState {
+            today,
+            dragging: self.dragging,
+            copy_drag: self.dragging.is_some() && ctrl,
+            editing: self.editing,
+            pointer,
+            note_open: self.note_open,
+            // One-shot requests: consumed by this frame.
+            focus_note: self.focus_note.take(),
+            scroll_to: self.scroll_to.take(),
+            search: &search,
+        };
+        let mut actions = Vec::new();
+        let mut drop = None;
+
+        // Panels must be added before the central panel; the first bottom panel is lowest.
+        self.toolbar(ui, vs);
+        self.status_bar(ui);
+        self.pool_panel(ui, vs, &mut actions, &mut drop);
+        self.days_panel(ui, vs, &mut actions, &mut drop);
+        self.card_editor(&ctx);
+        self.move_dialog(&ctx);
+        self.settings_window(&ctx);
+        self.day_color_dialog(&ctx);
+        self.search_popup(&ctx, pointer);
+
+        if !actions.is_empty() {
+            self.apply_actions(actions);
+        }
+        self.handle_drag(&ctx, vs, drop);
+        if main_ui_click {
+            // Clicking anywhere else closes the editor — unless the click opened a
+            // card (then the editor simply switches to it, without flicker).
+            if self.editor_opens == editor_opens_before {
+                self.editing = None;
+                self.confirm_delete = false;
+            }
+            self.day_color_dialog = None;
+        }
+        self.commit_history();
+        // One-shot requests made this frame are handled on the next one.
+        if self.scroll_to.is_some() || self.focus_note.is_some() {
+            ctx.request_repaint();
+        }
+        self.autosave(&ctx);
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let find = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+        if ctx.input_mut(|i| i.consume_shortcut(&find)) {
+            self.focus_search = true;
+            ctx.request_repaint();
+        }
+        // A focused text field gets Ctrl+Z for its own text undo.
+        if self.dragging.is_some() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let undo = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+        let redo_shift = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        let redo_y = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
+        let (do_undo, do_redo) = ctx.input_mut(|i| {
+            // Check Ctrl+Shift+Z first: Ctrl+Z also matches it.
+            let redo = i.consume_shortcut(&redo_shift) || i.consume_shortcut(&redo_y);
+            let undo = !redo && i.consume_shortcut(&undo);
+            (undo, redo)
+        });
+        if do_undo {
+            self.undo();
+            ctx.request_repaint();
+        } else if do_redo {
+            self.redo();
+            ctx.request_repaint();
+        }
+    }
+
+    fn apply_actions(&mut self, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Edit(id) => self.open_editor(id, false),
+                Action::StartDrag(id) => self.dragging = Some(id),
+                Action::ToggleDone(id) => {
+                    if let Some(c) = self.data.card_mut(id) {
+                        c.done = !c.done;
+                        self.changed(EditKind::Discrete);
+                    }
+                }
+                Action::Duplicate(id) => {
+                    if let Some(new_id) = self.data.duplicate(id) {
+                        if self.editing == Some(id) {
+                            self.open_editor(new_id, true);
+                        }
+                        self.changed(EditKind::Discrete);
+                    }
+                }
+                Action::ToPool(id) => {
+                    if self.data.move_card(id, Loc::Pool, usize::MAX) {
+                        self.changed(EditKind::Discrete);
+                    }
+                }
+                Action::Delete(id) => {
+                    if let Some(card) = self.data.delete(id) {
+                        self.changed(EditKind::Discrete);
+                        self.set_status(format!("已删除「{}」，Ctrl+Z 可撤销", card.display_title()));
+                    }
+                    if self.editing == Some(id) {
+                        self.editing = None;
+                        self.confirm_delete = false;
+                    }
+                }
+                Action::MoveTo(id, date) => {
+                    if self.data.move_card(id, Loc::Day(date), usize::MAX) {
+                        self.changed(EditKind::Discrete);
+                        self.set_status(format!("已移到 {}", dates::month_day_weekday(date)));
+                    }
+                }
+                Action::PickDate(id) => {
+                    let date = match self.data.locate(id) {
+                        Some((Loc::Day(d), _)) => d,
+                        _ => self.today(),
+                    };
+                    self.move_dialog = Some((id, date));
+                }
+                Action::NewIn(loc) => {
+                    let id = self.new_card(loc, String::new());
+                    self.open_editor(id, true);
+                    self.changed(EditKind::Discrete);
+                }
+                Action::OpenNote(date) => {
+                    self.note_open = Some(date);
+                    self.focus_note = Some(date);
+                }
+                Action::CloseNote(date) => {
+                    if self.note_open == Some(date) {
+                        self.note_open = None;
+                    }
+                }
+                Action::NoteChanged(date) => self.changed(EditKind::Note(date)),
+                Action::DayColor(date, color) => self.set_day_color(date, color, EditKind::Discrete),
+                Action::PickDayColor(date) => self.day_color_dialog = Some(date),
+            }
+        }
+    }
+
+    fn set_day_color(&mut self, date: Date, color: Option<Rgb>, kind: EditKind) {
+        let day = self.data.days.entry(date).or_default();
+        if day.color != color {
+            day.color = color;
+            self.changed(kind);
+        }
+    }
+
+    fn roll_over_overdue(&mut self) {
+        let today = self.today();
+        let n = self.data.roll_over_overdue(today);
+        if n > 0 {
+            self.changed(EditKind::Discrete);
+            self.set_status(format!("已把 {n} 张逾期卡片移到今天"));
+            self.reveal(today);
+        }
+    }
+
+    // ----- drag & drop -----------------------------------------------------------
+
+    fn handle_drag(&mut self, ctx: &egui::Context, vs: ViewState<'_>, drop: Option<DropTarget>) {
+        let Some(id) = self.dragging else {
+            self.nav_dwell = None;
+            return;
+        };
+
+        let (released, down, escape, copy, time) = ctx.input(|i| {
+            (
+                i.pointer.any_released(),
+                i.pointer.any_down(),
+                i.key_pressed(Key::Escape),
+                i.modifiers.command,
+                i.time,
+            )
+        });
+        if escape {
+            self.dragging = None;
+            self.nav_dwell = None;
+            return;
+        }
+        if released || !down {
+            if let Some(t) = drop {
+                if copy {
+                    if self.data.copy_card(id, t.loc, t.index).is_some() {
+                        self.changed(EditKind::Discrete);
+                        self.set_status("已复制一张");
+                    }
+                } else if self.data.move_card(id, t.loc, t.index) {
+                    self.changed(EditKind::Discrete);
+                }
+            }
+            self.dragging = None;
+            self.nav_dwell = None;
+            return;
+        }
+
+        // Turn the page by hovering over 上一周 / 下一周.
+        let dir = vs.pointer.and_then(|p| {
+            if self.nav_rects[0].contains(p) {
+                Some(-1)
+            } else if self.nav_rects[1].contains(p) {
+                Some(1)
+            } else {
+                None
+            }
+        });
+        self.nav_dwell = match (dir, self.nav_dwell) {
+            (Some(d), Some((d0, since))) if d == d0 => {
+                if time - since >= NAV_DWELL_SECS {
+                    self.start = self.start.saturating_add(days(7 * d));
+                    Some((d, time))
+                } else {
+                    Some((d0, since))
+                }
+            }
+            (Some(d), _) => Some((d, time)),
+            (None, _) => None,
+        };
+
+        // Floating copy of the card that follows the pointer.
+        if let (Some(card), Some(p)) = (self.data.card(id), vs.pointer) {
+            egui::Area::new(Id::unique("drag_ghost"))
+                .order(Order::Tooltip)
+                .fixed_pos(p + Vec2::new(12.0, 8.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    ui.multiply_opacity(0.9);
+                    let rect = paint_card(ui, card, COL_W, false);
+                    if copy {
+                        ui.painter().text(
+                            rect.right_top() + Vec2::new(-6.0, 4.0),
+                            egui::Align2::RIGHT_TOP,
+                            "+ 复制",
+                            egui::FontId::proportional(12.0),
+                            ACCENT,
+                        );
+                    }
+                });
+        }
+        ctx.set_cursor_icon(match (drop.is_some(), copy, dir.is_some()) {
+            (true, true, _) => CursorIcon::Copy,
+            (true, false, _) | (false, _, true) => CursorIcon::Grabbing,
+            (false, _, false) => CursorIcon::NoDrop,
+        });
+        ctx.request_repaint();
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+}
+
+/// Was there a primary click this frame on the main window itself — not on a
+/// window (card editor, dialogs) or a popup (menus, color picker, search results)?
+fn main_ui_clicked(ctx: &egui::Context) -> bool {
+    let pos = ctx.input(|i| {
+        if i.pointer.primary_clicked() {
+            i.pointer.interact_pos()
+        } else {
+            None
+        }
+    });
+    // The main window's panels are not areas: no layer is found there.
+    pos.is_some_and(|p| ctx.layer_id_at(p).is_none_or(|l| l.order == Order::Background))
+}
+
+/// Small "(N)" style helper used by several panels.
+fn weak(text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).weak()
+}

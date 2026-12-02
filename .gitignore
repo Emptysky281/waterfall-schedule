@@ -1,0 +1,8 @@
+/target
+
+# Files the app writes next to its exe (in case it is run from the repo folder)
+schedule_data*.json
+window_state.ron
+backup/
+export/
+*.tmp

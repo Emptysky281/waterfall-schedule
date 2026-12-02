@@ -1,0 +1,37 @@
+[package]
+name = "waterfall_schedule"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "轻量的瀑布式日程卡片工具（Rust + egui）"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/Emptysky281/waterfall-schedule"
+
+[dependencies]
+# glow (OpenGL) backend instead of the default wgpu: smaller binary, faster build
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "system_fonts",
+    "clipboard",
+    "persistence",
+] }
+egui_extras = { version = "0.38", default-features = false, features = ["datepicker", "serde"] }
+jiff = { version = "1", features = ["serde"] }
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", default-features = false }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+winreg = "0.56.0"
