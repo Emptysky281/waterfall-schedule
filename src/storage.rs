@@ -50,7 +50,7 @@ pub fn load(path: &Path) -> Loaded {
     };
     match serde_json::from_str::<Data>(&text) {
         Ok(mut data) => {
-            data.fix_next_id();
+            data.normalize();
             Loaded {
                 data,
                 message: None,

@@ -67,6 +67,10 @@ pub struct App {
     note_open: Option<Date>,
     focus_note: Option<Date>,
     scroll_to: Option<Date>,
+    scroll_to_card: Option<u64>,
+    /// Card areas of days with more cards than fit (last frame): the wheel scrolls
+    /// those vertically instead of moving the dates sideways.
+    overflow_zones: Vec<Rect>,
 
     dirty_since: Option<Instant>,
     last_backup_day: Option<Date>,
@@ -118,6 +122,8 @@ impl App {
             note_open: None,
             focus_note: None,
             scroll_to: None,
+            scroll_to_card: None,
+            overflow_zones: Vec::new(),
             dirty_since: None,
             last_backup_day: None,
             status,
@@ -297,6 +303,7 @@ impl App {
             // One-shot requests: consumed by this frame.
             focus_note: self.focus_note.take(),
             scroll_to: self.scroll_to.take(),
+            scroll_to_card: self.scroll_to_card.take(),
             search: &search,
         };
         let mut actions = Vec::new();
@@ -328,7 +335,7 @@ impl App {
         }
         self.commit_history();
         // One-shot requests made this frame are handled on the next one.
-        if self.scroll_to.is_some() || self.focus_note.is_some() {
+        if self.scroll_to.is_some() || self.scroll_to_card.is_some() || self.focus_note.is_some() {
             ctx.request_repaint();
         }
         self.autosave(&ctx);

@@ -24,9 +24,12 @@ impl App {
         drop: &mut Option<DropTarget>,
     ) {
         egui::CentralPanel::default_margins().show(ui, |ui| {
-            wheel_scrolls_sideways(ui);
-            let col_h = (ui.available_height() - 14.0).max(300.0);
-            ScrollArea::both()
+            // Uses last frame's overflowing card areas (this frame's are not laid out yet).
+            wheel_scrolls_sideways(ui, &self.overflow_zones);
+            let mut overflow_zones = Vec::new();
+            // Columns have a fixed height; a day with too many cards scrolls on its own.
+            let col_h = (ui.available_height() - 14.0).max(160.0);
+            ScrollArea::horizontal()
                 .id_salt("days_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -35,17 +38,19 @@ impl App {
                         for i in 0..self.data.settings.num_days {
                             let date = self.start.saturating_add(days(i));
                             let day = self.data.days.entry(date).or_default();
-                            day_column(ui, date, day, col_h, vs, actions, drop);
+                            day_column(ui, date, day, col_h, vs, actions, drop, &mut overflow_zones);
                         }
                     });
                     if vs.dragging.is_some() {
-                        edge_autoscroll(ui, vs.pointer, true, true);
+                        edge_autoscroll(ui, vs.pointer, true, false);
                     }
                 });
+            self.overflow_zones = overflow_zones;
         });
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn day_column(
     ui: &mut Ui,
     date: Date,
@@ -54,6 +59,7 @@ fn day_column(
     vs: ViewState<'_>,
     actions: &mut Vec<Action>,
     drop: &mut Option<DropTarget>,
+    overflow_zones: &mut Vec<Rect>,
 ) {
     let is_today = date == vs.today;
     let is_past = date < vs.today;
@@ -79,6 +85,7 @@ fn day_column(
     let Day { cards, note, .. } = day;
     let mut card_rects: Vec<Rect> = Vec::with_capacity(cards.len());
     let mut cards_top = 0.0;
+    let mut cards_view = Rect::NOTHING;
 
     let (col_rect, col_resp) = ui
         .allocate_ui_with_layout(
@@ -151,16 +158,38 @@ fn day_column(
                         ui.separator();
 
                         // Cards (the "waterfall").
+                        // Cards (the "waterfall"): between the header and the note box,
+                        // scrolling on their own when there are more than fit.
                         cards_top = ui.cursor().top();
-                        for card in cards.iter() {
-                            card_rects.push(card_ui(ui, card, COL_W, Loc::Day(date), vs, actions));
+                        let bottom = top + (col_h - 16.0);
+                        // The note box only exists if there is a note, or the 备注 button opened it.
+                        let note_visible = !note.is_empty() || vs.note_open == Some(date);
+                        let note_space = if note_visible {
+                            note_height(ui, date) + ui.spacing().item_spacing.y
+                        } else {
+                            0.0
+                        };
+                        let out = ScrollArea::vertical()
+                            .id_salt(("cards_scroll", date))
+                            .max_height((bottom - cards_top - note_space).max(40.0))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for card in cards.iter() {
+                                    card_rects.push(card_ui(ui, card, COL_W, Loc::Day(date), vs, actions));
+                                }
+                                if vs.dragging.is_some() {
+                                    edge_autoscroll(ui, vs.pointer, false, true);
+                                }
+                            });
+                        cards_view = out.inner_rect;
+                        if out.content_size.y > out.inner_rect.height() + 0.5 {
+                            // Here the wheel scrolls this column instead of the dates.
+                            overflow_zones.push(out.inner_rect.intersect(ui.clip_rect()));
                         }
 
-                        // The note box only exists if there is a note, or the 备注 button opened it.
-                        if note.is_empty() && vs.note_open != Some(date) {
-                            return;
+                        if note_visible {
+                            note_block(ui, date, note, bottom, vs, actions);
                         }
-                        note_block(ui, date, note, top + (col_h - 16.0), vs, actions);
                     })
                     .response
                     .rect
@@ -197,18 +226,32 @@ fn day_column(
     });
     let painter = ui.painter();
     painter.rect_stroke(col_rect, 8, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
-    let y = if card_rects.is_empty() {
+    let mut y = if card_rects.is_empty() {
         cards_top + 2.0
     } else if index == 0 {
         card_rects[0].top() - 3.0
     } else {
         card_rects[index - 1].bottom() + 3.0
     };
+    if cards_view.height() > 4.0 {
+        // Neighbouring cards may be scrolled out of view: keep the line inside it.
+        y = y.clamp(cards_view.top() + 1.0, cards_view.bottom() - 1.0);
+    }
     painter.hline(
         (col_rect.left() + 10.0)..=(col_rect.right() - 10.0),
         y,
         Stroke::new(3.0, ACCENT),
     );
+}
+
+fn note_height_id(date: Date) -> Id {
+    Id::unique(("note_block_height", date))
+}
+
+/// Height of a day's note block. It can't be known before layout, so this is
+/// last frame's measurement.
+fn note_height(ui: &Ui, date: Date) -> f32 {
+    ui.data(|d| d.get_temp(note_height_id(date))).unwrap_or(48.0)
 }
 
 /// The note editor, pinned so its bottom sits at `bottom` (notes line up across
@@ -221,9 +264,8 @@ fn note_block(
     vs: ViewState<'_>,
     actions: &mut Vec<Action>,
 ) {
-    // Height can't be known before layout: use last frame's measurement.
-    let height_id = Id::unique(("note_block_height", date));
-    let last_h: f32 = ui.data(|d| d.get_temp(height_id)).unwrap_or(48.0);
+    let height_id = note_height_id(date);
+    let last_h = note_height(ui, date);
     let filler = bottom - last_h - ui.cursor().top();
     if filler > 0.0 {
         ui.add_space(filler);
@@ -241,7 +283,7 @@ fn note_block(
         visuals.widgets.noninteractive.bg_stroke
     };
     ui.label(RichText::new("备注").small().weak());
-    let resp = Frame::new()
+    let framed = Frame::new()
         .fill(visuals.extreme_bg_color)
         .stroke(stroke)
         .corner_radius(4)
@@ -265,10 +307,12 @@ fn note_block(
                     )
                 })
                 .inner
-        })
-        .inner;
+        });
+    let resp = framed.inner;
 
-    let h = ui.min_rect().bottom() - block_top;
+    // Measure the block itself. (Not `ui.min_rect()`: the column has a minimum
+    // height, so that bottom never moves up and the note could only ever grow.)
+    let h = framed.response.rect.bottom() - block_top;
     if (h - last_h).abs() > 0.5 {
         ui.data_mut(|d| d.insert_temp(height_id, h));
         ui.ctx().request_repaint(); // re-place it with the right height

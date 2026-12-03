@@ -143,7 +143,12 @@ pub struct Card {
     pub color: Rgb,
     #[serde(default)]
     pub done: bool,
+    /// 1 (highest) ..= 5 (lowest); `None` = no priority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
 }
+
+pub const PRIORITIES: std::ops::RangeInclusive<u8> = 1..=5;
 
 impl Card {
     /// Case-insensitive match on title or detail. `query_lower` must already be lowercase.
@@ -233,6 +238,15 @@ impl Data {
         self.next_id
     }
 
+    /// Repair what a hand-edited file could get wrong: ids and priorities.
+    pub fn normalize(&mut self) {
+        self.fix_next_id();
+        let cards = self.pool.iter_mut().chain(self.days.values_mut().flat_map(|d| d.cards.iter_mut()));
+        for card in cards {
+            card.priority = card.priority.map(|p| p.clamp(*PRIORITIES.start(), *PRIORITIES.end()));
+        }
+    }
+
     /// Make sure `next_id` is above every id in the file (in case it was hand-edited).
     pub fn fix_next_id(&mut self) {
         let max = self
@@ -301,6 +315,7 @@ impl Data {
             detail: String::new(),
             color,
             done: false,
+            priority: None,
         });
         id
     }
@@ -546,9 +561,43 @@ mod tests {
             detail: String::new(),
             color: YELLOW,
             done: false,
+            priority: None,
         })
         .unwrap();
         assert!(json.contains(r##""color":"#f0be14""##), "{json}");
+    }
+
+    #[test]
+    fn priority_survives_moves_copies_and_saving() {
+        let mut d = sample();
+        let day = Loc::Day(date("2026-12-03"));
+        d.card_mut(1).unwrap().priority = Some(2);
+        d.move_card(1, day, 0);
+        assert_eq!(d.card(1).unwrap().priority, Some(2));
+        d.move_card(1, Loc::Pool, usize::MAX); // back to the card pool
+        assert_eq!(d.card(1).unwrap().priority, Some(2));
+        let copy = d.copy_card(1, day, 0).unwrap();
+        assert_eq!(d.card(copy).unwrap().priority, Some(2));
+        let dup = d.duplicate(1).unwrap();
+        assert_eq!(d.card(dup).unwrap().priority, Some(2));
+
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains(r#""priority":2"#));
+        assert_eq!(json.matches("priority").count(), 3, "unset priorities are not written");
+        let back: Data = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.card(1).unwrap().priority, Some(2));
+        assert_eq!(back.card(2).unwrap().priority, None);
+    }
+
+    #[test]
+    fn hand_edited_priorities_are_clamped() {
+        let json = r#"{"pool":[{"id":1,"title":"a","priority":0},{"id":2,"title":"b","priority":9},
+                                {"id":3,"title":"c","priority":4}]}"#;
+        let mut d: Data = serde_json::from_str(json).unwrap();
+        d.normalize();
+        let p: Vec<_> = d.pool.iter().map(|c| c.priority).collect();
+        assert_eq!(p, [Some(1), Some(5), Some(4)]);
+        assert_eq!(d.next_id, 3);
     }
 
     #[test]

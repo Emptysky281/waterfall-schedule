@@ -766,3 +766,186 @@ fn custom_column_color_dialog() {
     click_at(&mut h, away);
     assert_eq!(h.state().day_color_dialog, None, "closes on a click elsewhere");
 }
+
+// ----- priority ------------------------------------------------------------------------
+
+fn badge(h: &Harness<'_, App>, label: &str) -> Option<Rect> {
+    h.query_by_role_and_label(Role::Label, label).map(|n| n.rect())
+}
+
+#[test]
+fn priority_is_set_in_the_editor_and_shown_on_the_card() {
+    let mut h = harness();
+    assert!(badge(&h, "P2").is_none());
+    h.get_by_label("体检").click();
+    steps(&mut h, 3);
+    h.get_by_role_and_label(Role::Button, "P2").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().data.card(2).unwrap().priority, Some(2));
+    assert!(badge(&h, "P2").is_some(), "badge on the card");
+
+    h.get_by_role_and_label(Role::Button, "无").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().data.card(2).unwrap().priority, None);
+    assert!(badge(&h, "P2").is_none());
+
+    let away = in_column(&h, "12月5日");
+    click_at(&mut h, away);
+    ctrl(&mut h, Key::Z);
+    assert_eq!(h.state().data.card(2).unwrap().priority, Some(2), "undoable");
+}
+
+#[test]
+fn priority_stays_when_dragged_to_the_card_pool() {
+    let mut h = harness_with(|d| d.card_mut(3).unwrap().priority = Some(1));
+    let from = center_of(&h, "周会");
+    let to = h.get_by_label("咖啡").rect().left_center() + Vec2::new(4.0, 0.0);
+    drag_and_drop(&mut h, from, to);
+    assert_eq!(h.state().data.locate(3).unwrap().0, Loc::Pool);
+    assert_eq!(h.state().data.card(3).unwrap().priority, Some(1));
+    let b = badge(&h, "P1").expect("badge still shown in the card pool");
+    assert!(b.top() > center_of(&h, "卡片栏").y, "…on the card in the pool");
+}
+
+#[test]
+fn badge_sits_top_right_and_long_titles_wrap_before_it() {
+    let long = "这是一个很长很长的卡片标题，用来检查换行时不会压到优先级标签";
+    let h = harness_with(|d| {
+        let id = d.add_card(Loc::Day(date("2026-12-03")), long.into());
+        d.card_mut(id).unwrap().priority = Some(3);
+    });
+    let title = h.get_by_label(long).rect();
+    let b = badge(&h, "P3").unwrap();
+    let day = h.get_by_label("12月3日").rect();
+    assert!(title.height() > 25.0, "title wraps: {title:?}");
+    assert!(title.right() <= b.left(), "title {title:?} overlaps badge {b:?}");
+    assert!((b.top() - title.top()).abs() < 4.0, "badge on the first line: {b:?} vs {title:?}");
+    assert!(b.right() <= day.left() + COL_W + 0.5, "badge inside the card: {b:?}");
+}
+
+// ----- scrolling inside a day with many cards -----------------------------------------
+
+/// 12-03 gets 25 cards (far more than fit) and a note; the other days stay short.
+fn long_day() -> Harness<'static, App> {
+    harness_with(|d| {
+        for i in 0..25 {
+            d.add_card(Loc::Day(date("2026-12-03")), format!("长列表{i}"));
+        }
+        d.days.entry(date("2026-12-03")).or_default().note = "长的一天".into();
+    })
+}
+
+fn wheel_down_with(h: &mut Harness<'_, App>, at: Pos2, modifiers: Modifiers) {
+    h.event(Event::ModifiersChanged(modifiers));
+    h.hover_at(at);
+    h.step();
+    h.event(Event::MouseWheel {
+        unit: eframe::egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, -3.0),
+        phase: eframe::egui::TouchPhase::Move,
+        source: eframe::egui::MouseWheelSource::Unknown,
+        modifiers,
+    });
+    steps(h, 40);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+}
+
+fn top_of(h: &Harness<'_, App>, label: &str) -> f32 {
+    h.get_by_label(label).rect().top()
+}
+
+#[test]
+fn wheel_over_a_long_day_scrolls_its_cards() {
+    let mut h = long_day();
+    let (cards_before, dates_before) = (top_of(&h, "长列表0"), h.get_by_label("12月5日").rect().left());
+    let at = center_of(&h, "长列表2");
+    wheel_down(&mut h, at);
+    let cards_after = top_of(&h, "长列表0");
+    assert!(cards_after < cards_before - 50.0, "cards scroll up: {cards_before} -> {cards_after}");
+    assert_eq!(h.get_by_label("12月5日").rect().left(), dates_before, "dates stay");
+}
+
+#[test]
+fn wheel_over_the_header_of_a_long_day_moves_the_dates() {
+    let mut h = long_day();
+    let (cards_before, dates_before) = (top_of(&h, "长列表0"), h.get_by_label("12月5日").rect().left());
+    let at = center_of(&h, "12月3日"); // header, above the line
+    wheel_down(&mut h, at);
+    assert!(h.get_by_label("12月5日").rect().left() < dates_before - 100.0, "dates move");
+    assert_eq!(top_of(&h, "长列表0"), cards_before, "cards stay");
+}
+
+#[test]
+fn shift_wheel_over_a_long_day_moves_the_dates() {
+    let mut h = long_day();
+    let (cards_before, dates_before) = (top_of(&h, "长列表0"), h.get_by_label("12月5日").rect().left());
+    let at = center_of(&h, "长列表2");
+    wheel_down_with(&mut h, at, Modifiers::SHIFT);
+    assert!(h.get_by_label("12月5日").rect().left() < dates_before - 50.0, "dates move");
+    assert_eq!(top_of(&h, "长列表0"), cards_before, "cards stay");
+}
+
+#[test]
+fn a_long_day_keeps_its_height_and_note() {
+    let short = harness();
+    let h = long_day();
+    assert_eq!(h.state().overflow_zones.len(), 1, "only 12-03 overflows");
+    let pool_y = center_of(&h, "卡片栏").y;
+    assert_eq!(pool_y, center_of(&short, "卡片栏").y, "the column does not push the card pool down");
+    let note = h.query_all_by_value("长的一天").next().expect("note shown").rect();
+    assert!(note.bottom() < pool_y, "note stays visible at the bottom: {note:?}");
+    let zone = h.state().overflow_zones[0];
+    assert!(zone.bottom() <= note.top(), "cards end above the note: {zone:?} {note:?}");
+}
+
+#[test]
+fn dragging_near_the_bottom_of_a_long_day_scrolls_it() {
+    let mut h = long_day();
+    let zone = h.state().overflow_zones[0];
+    let before = top_of(&h, "长列表0");
+    let from = center_of(&h, "咖啡");
+    let to = zone.center_bottom() - Vec2::new(0.0, 8.0);
+    drag_to(&mut h, from, to);
+    steps(&mut h, 8);
+    assert!(top_of(&h, "长列表0") < before - 30.0, "auto-scrolls while dragging");
+    release(&mut h, to, Modifiers::NONE);
+    assert!(ids_on(&h, "2026-12-03").contains(&1), "dropped into that day");
+}
+
+#[test]
+fn search_scrolls_a_long_day_to_the_found_card() {
+    let mut h = long_day();
+    let zone = h.state().overflow_zones[0];
+    assert!(!zone.contains(center_of(&h, "长列表24")), "starts out of view");
+    search_for(&mut h, "长列表24");
+    h.get_by_role_and_label(Role::Button, "长列表24 12月3日 周四").click();
+    steps(&mut h, 4);
+    let zone = h.state().overflow_zones[0];
+    let card = center_of(&h, "长列表24");
+    assert!(zone.contains(card), "found card scrolled into view: {card:?} in {zone:?}");
+}
+
+#[test]
+fn note_box_shrinks_again_when_line_breaks_are_deleted() {
+    let mut h = harness_with(|d| {
+        // (3 lines fit without the note box scrolling, so the text's rect is the box's.)
+        d.days.entry(date("2026-12-03")).or_default().note = "1\n2\n3".into();
+    });
+    steps(&mut h, 3);
+    let note_rect = |h: &Harness<'_, App>| h.query_all_by_role(Role::MultilineTextInput).next().unwrap().rect();
+    let tall = note_rect(&h);
+    // Select everything in the note and type one line: the line breaks are gone.
+    click_at(&mut h, tall.center());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.step();
+    h.event(Event::Text("1".into()));
+    steps(&mut h, 4);
+    assert_eq!(h.state().data.days[&date("2026-12-03")].note, "1");
+    let short = note_rect(&h);
+    assert!(short.height() < tall.height() - 20.0, "box shrinks: {tall:?} -> {short:?}");
+    assert!(
+        (short.bottom() - tall.bottom()).abs() < 2.0,
+        "and stays at the bottom of the column, no gap below: {tall:?} -> {short:?}"
+    );
+}

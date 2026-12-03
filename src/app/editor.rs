@@ -8,7 +8,7 @@ use crate::dates;
 use crate::history::EditKind;
 use crate::model::Loc;
 use crate::theme::DANGER;
-use crate::widgets::{Action, color_choice, color_choice_opt};
+use crate::widgets::{Action, color_choice, color_choice_opt, priority_choice};
 
 impl App {
     pub(super) fn card_editor(&mut self, ctx: &egui::Context) {
@@ -66,6 +66,10 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("颜色");
                     color_changed |= color_choice(ui, &mut card.color);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("优先级");
+                    other_changed |= priority_choice(ui, &mut card.priority);
                 });
                 other_changed |= ui.checkbox(&mut card.done, "已完成").changed();
 

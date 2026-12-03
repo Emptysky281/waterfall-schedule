@@ -7,13 +7,16 @@ use eframe::egui::{
 use jiff::civil::Date;
 
 use crate::dates::{self, days};
-use crate::model::{Card, Loc, PRESETS, Rgb};
-use crate::theme::{ACCENT, DANGER, color32, mix, preview};
+use crate::model::{Card, Loc, PRESETS, PRIORITIES, Rgb};
+use crate::theme::{ACCENT, DANGER, color32, mix, preview, priority_color, text_on};
 
 /// Inner width of a date column (= width of the cards in it).
 pub const COL_W: f32 = 210.0;
 /// Width of cards in the card pool.
 pub const POOL_CARD_W: f32 = 210.0;
+/// Size of the priority badge in a card's top-right corner.
+const BADGE: Vec2 = Vec2::new(24.0, 18.0);
+
 /// Maximum height of a note editor before it scrolls.
 pub const NOTE_H: f32 = 70.0;
 
@@ -32,6 +35,8 @@ pub struct ViewState<'a> {
     pub focus_note: Option<Date>,
     /// Day column to scroll into view this frame.
     pub scroll_to: Option<Date>,
+    /// Card to scroll into view (inside its day's own scrolling card list).
+    pub scroll_to_card: Option<u64>,
     /// Lowercase search query; empty when not searching.
     pub search: &'a str,
 }
@@ -89,7 +94,8 @@ pub fn paint_card(ui: &mut Ui, card: &Card, width: f32, overdue: bool) -> Rect {
                     bottom: 7,
                 })
                 .show(ui, |ui| {
-                    ui.set_width(width - 23.0);
+                    let inner_w = width - 23.0;
+                    ui.set_width(inner_w);
                     // (`strong` would override `weak`, so done cards don't use it.)
                     let text = if card.done {
                         RichText::new(format!("✔ {}", card.display_title()))
@@ -98,7 +104,29 @@ pub fn paint_card(ui: &mut Ui, card: &Card, width: f32, overdue: bool) -> Rect {
                     } else {
                         RichText::new(card.display_title()).strong()
                     };
-                    ui.add(Label::new(text).wrap().selectable(false));
+                    let title = Label::new(text).wrap().selectable(false);
+                    match card.priority {
+                        // Title on the left (narrower, so it wraps before the badge),
+                        // priority badge in the top-right corner.
+                        Some(p) => {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let title_w = inner_w - BADGE.x - 4.0;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(title_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(title_w);
+                                        ui.add(title);
+                                    },
+                                );
+                                priority_badge(ui, p, card.done, base);
+                            });
+                        }
+                        None => {
+                            ui.add(title);
+                        }
+                    }
                     if !card.detail.trim().is_empty() {
                         ui.add(
                             Label::new(RichText::new(preview(&card.detail)).small().weak())
@@ -124,6 +152,61 @@ pub fn paint_card(ui: &mut Ui, card: &Card, width: f32, overdue: bool) -> Rect {
         accent,
     );
     rect
+}
+
+/// The "P1" … "P5" pill. Dimmed on done cards.
+fn priority_badge(ui: &mut Ui, p: u8, done: bool, base: egui::Color32) {
+    let (rect, resp) = ui.allocate_exact_size(BADGE, Sense::hover());
+    let label = format!("P{p}");
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &label));
+    let color = priority_color(p);
+    let fill = if done { mix(base, color, 0.45) } else { color };
+    let pill = rect.shrink2(Vec2::new(0.0, 1.0));
+    ui.painter().rect_filled(pill, 4, fill);
+    ui.painter().text(
+        pill.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(11.5),
+        text_on(fill),
+    );
+}
+
+/// Priority picker: 无 / P1 … P5. Returns true if changed.
+pub fn priority_choice(ui: &mut Ui, priority: &mut Option<u8>) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui
+            .add(egui::Button::new("无").selected(priority.is_none()))
+            .on_hover_text("不设优先级")
+            .clicked()
+            && priority.is_some()
+        {
+            *priority = None;
+            changed = true;
+        }
+        for p in PRIORITIES {
+            let color = priority_color(p);
+            let selected = *priority == Some(p);
+            let text = RichText::new(format!("P{p}")).strong();
+            let button = if selected {
+                egui::Button::new(text.color(text_on(color))).fill(color)
+            } else {
+                egui::Button::new(text.color(color))
+            };
+            let tip = match p {
+                1 => "P1 最高",
+                5 => "P5 最低",
+                _ => "1 最高，5 最低",
+            };
+            if ui.add(button).on_hover_text(tip).clicked() && !selected {
+                *priority = Some(p);
+                changed = true;
+            }
+        }
+    });
+    changed
 }
 
 /// A card with click (edit), drag (move / Ctrl = copy) and right-click (menu) handling.
@@ -167,6 +250,9 @@ pub fn card_ui(
         if overdue {
             resp = resp.on_hover_text("逾期未完成");
         }
+    }
+    if vs.scroll_to_card == Some(card.id) {
+        ui.scroll_to_rect(rect, Some(Align::Center));
     }
     if hit || vs.editing == Some(card.id) {
         ui.painter()
@@ -324,13 +410,20 @@ pub fn edge_autoscroll(ui: &Ui, pointer: Option<Pos2>, horizontal: bool, vertica
     }
 }
 
-/// Over the date area a plain mouse wheel scrolls left/right, and Shift+wheel
-/// scrolls up/down (egui's default is the other way around).
-pub fn wheel_scrolls_sideways(ui: &Ui) {
+/// Over the date area the mouse wheel scrolls left/right (egui's default is up/down).
+///
+/// Except over `vertical_zones` (the card areas of days with more cards than fit):
+/// there the wheel is left alone, so it scrolls that day's cards up and down.
+/// Shift+wheel always scrolls left/right (egui turns it into a sideways delta itself).
+pub fn wheel_scrolls_sideways(ui: &Ui, vertical_zones: &[Rect]) {
     /// One wheel notch only moves ~40 px; columns are ~230 px wide.
     const WHEEL_X_SPEED: f32 = 2.0;
     if !ui.rect_contains_pointer(ui.max_rect()) {
         return; // includes "covered by the editor window or a menu"
+    }
+    let pointer = ui.ctx().input(|i| i.pointer.latest_pos());
+    if pointer.is_some_and(|p| vertical_zones.iter().any(|z| z.contains(p))) {
+        return;
     }
     ui.ctx().input_mut(|i| {
         let d = i.smooth_scroll_delta;
@@ -341,8 +434,6 @@ pub fn wheel_scrolls_sideways(ui: &Ui) {
             );
             let speed = if trackpad { 1.0 } else { WHEEL_X_SPEED };
             i.smooth_scroll_delta = Vec2::new(d.y * speed, 0.0);
-        } else if d.y == 0.0 && d.x != 0.0 && i.modifiers.shift {
-            i.smooth_scroll_delta = Vec2::new(0.0, d.x);
         }
     });
 }

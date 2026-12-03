@@ -22,7 +22,8 @@ pub fn markdown(data: &Data, from: Date, to: Date) -> String {
             total += 1;
             done += usize::from(card.done);
             let check = if card.done { 'x' } else { ' ' };
-            let _ = writeln!(out, "- [{check}] {}", card.display_title());
+            let priority = card.priority.map(|p| format!("[P{p}] ")).unwrap_or_default();
+            let _ = writeln!(out, "- [{check}] {priority}{}", card.display_title());
             for line in card.detail.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 let _ = writeln!(out, "  - {line}");
             }
@@ -63,7 +64,8 @@ mod tests {
         let a = d.add_card(Loc::Day(date("2026-12-01")), "周会".into());
         d.card_mut(a).unwrap().done = true;
         d.card_mut(a).unwrap().detail = "10:00 三楼\n\n带电脑".into();
-        d.add_card(Loc::Day(date("2026-12-01")), "评审".into());
+        let review = d.add_card(Loc::Day(date("2026-12-01")), "评审".into());
+        d.card_mut(review).unwrap().priority = Some(1);
         d.days.entry(date("2026-12-03")).or_default().note = "交周报\n下午快递".into();
         d.days.entry(date("2026-12-04")).or_default(); // empty: skipped
         d.add_card(Loc::Day(date("2026-12-08")), "下周的".into()); // outside range
@@ -78,7 +80,7 @@ mod tests {
 - [x] 周会
   - 10:00 三楼
   - 带电脑
-- [ ] 评审
+- [ ] [P1] 评审
 
 ## 12月3日 周四
 

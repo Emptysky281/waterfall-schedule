@@ -156,6 +156,7 @@ impl App {
         match target {
             Target::Card(Loc::Day(date), id) => {
                 self.reveal(date);
+                self.scroll_to_card = Some(id); // it may be far down a long day
                 self.open_editor(id, false);
             }
             Target::Card(Loc::Pool, id) => {
