@@ -52,7 +52,6 @@ pub struct App {
     focus_editor: bool,
     /// Custom color dialog for this date column.
     day_color_dialog: Option<Date>,
-    confirm_delete: bool,
     /// "Move to date" dialog: card id and the chosen date.
     move_dialog: Option<(u64, Date)>,
     quick_title: String,
@@ -110,7 +109,6 @@ impl App {
             editor_opens: 0,
             focus_editor: false,
             day_color_dialog: None,
-            confirm_delete: false,
             move_dialog: None,
             quick_title: String::new(),
             search: String::new(),
@@ -205,7 +203,6 @@ impl App {
 
     fn after_undo_redo(&mut self, msg: &str) {
         self.dragging = None;
-        self.confirm_delete = false;
         self.mark_dirty();
         self.set_status(msg);
     }
@@ -273,7 +270,6 @@ impl App {
         self.editor_opens += 1;
         self.editing = Some(id);
         self.focus_editor = focus;
-        self.confirm_delete = false;
     }
 
     // ----- the frame -----------------------------------------------------------
@@ -329,7 +325,6 @@ impl App {
             // card (then the editor simply switches to it, without flicker).
             if self.editor_opens == editor_opens_before {
                 self.editing = None;
-                self.confirm_delete = false;
             }
             self.day_color_dialog = None;
         }
@@ -367,6 +362,41 @@ impl App {
             self.redo();
             ctx.request_repaint();
         }
+        // Del deletes the selected card (the one open in the editor). Not while
+        // typing: then Del deletes text (we returned above).
+        if let Some(id) = self.editing
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
+        {
+            self.apply_actions(vec![Action::Delete(id)]);
+            ctx.request_repaint();
+        }
+        // Ctrl+C copies the selected card. The window layer delivers Ctrl+C as a
+        // clipboard `Event::Copy`, not as a key press (a key press is accepted too).
+        if let Some(id) = self.editing
+            && ctx.input_mut(|i| {
+                match i.events.iter().position(|e| matches!(e, egui::Event::Copy)) {
+                    Some(pos) => {
+                        i.events.remove(pos);
+                        true
+                    }
+                    None => i.consume_key(Modifiers::COMMAND, Key::C),
+                }
+            })
+        {
+            self.copy_selected(id);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Ctrl+C: an exact copy right after the card, in the same day or the card pool.
+    /// The copy becomes the selected card, so pressing Ctrl+C again makes another.
+    fn copy_selected(&mut self, id: u64) {
+        let Some(new_id) = self.data.duplicate(id) else { return };
+        self.changed(EditKind::Discrete);
+        self.open_editor(new_id, false);
+        self.scroll_to_card = Some(new_id); // in case it lands below a long day's fold
+        let title = self.data.card(new_id).map_or("", |c| c.display_title()).to_owned();
+        self.set_status(format!("已复制一张「{title}」，Ctrl+Z 可撤销"));
     }
 
     fn apply_actions(&mut self, actions: Vec<Action>) {
@@ -400,7 +430,6 @@ impl App {
                     }
                     if self.editing == Some(id) {
                         self.editing = None;
-                        self.confirm_delete = false;
                     }
                 }
                 Action::MoveTo(id, date) => {

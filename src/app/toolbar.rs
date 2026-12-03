@@ -121,7 +121,7 @@ impl App {
         egui::Panel::bottom("status_bar").exact_size(24.0).show(ui, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    weak("Ctrl+拖动=复制 · 拖到「上/下一周」停留可翻页 · 右键卡片或日期列更多操作 · Ctrl+F 搜索 · Ctrl+Z 撤销")
+                    weak("Ctrl+拖动=复制 · 拖到「上/下一周」停留可翻页 · 右键卡片或日期列更多操作 · 选中卡片后 Ctrl+C 复制、Del 删除 · Ctrl+F 搜索 · Ctrl+Z 撤销")
                         .small(),
                 );
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

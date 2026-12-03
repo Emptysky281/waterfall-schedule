@@ -26,7 +26,6 @@ impl App {
         let mut action: Option<Action> = None;
         let focus = std::mem::take(&mut self.focus_editor);
         let data = &mut self.data;
-        let confirm_delete = &mut self.confirm_delete;
 
         egui::Window::new("编辑卡片")
             .id(Id::unique("card_editor"))
@@ -86,22 +85,22 @@ impl App {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("复制").clicked() {
+                    if ui
+                        .button("复制")
+                        .on_hover_text("复制一张放在旁边（快捷键 Ctrl+C）")
+                        .clicked()
+                    {
                         action = Some(Action::Duplicate(id));
                     }
                     if matches!(loc, Loc::Day(_)) && ui.button("移回卡片栏").clicked() {
                         action = Some(Action::ToPool(id));
                     }
-                    if *confirm_delete {
-                        ui.label(RichText::new("确定删除？").color(DANGER));
-                        if ui.button(RichText::new("删除").color(DANGER)).clicked() {
-                            action = Some(Action::Delete(id));
-                        }
-                        if ui.button("取消").clicked() {
-                            *confirm_delete = false;
-                        }
-                    } else if ui.button(RichText::new("删除").color(DANGER)).clicked() {
-                        *confirm_delete = true;
+                    if ui
+                        .button(RichText::new("删除").color(DANGER))
+                        .on_hover_text("删除这张卡片（快捷键 Del），可用 Ctrl+Z 撤销")
+                        .clicked()
+                    {
+                        action = Some(Action::Delete(id));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("完成").clicked() {
@@ -129,7 +128,6 @@ impl App {
         }
         if !open || close {
             self.editing = None;
-            self.confirm_delete = false;
         }
         if let Some(a) = action {
             self.apply_actions(vec![a]);

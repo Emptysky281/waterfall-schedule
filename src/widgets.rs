@@ -209,6 +209,30 @@ pub fn priority_choice(ui: &mut Ui, priority: &mut Option<u8>) -> bool {
     changed
 }
 
+/// A painter for outlines drawn just outside a card (hover, editing, search hit).
+///
+/// Cards sit in vertical scroll areas, which clip at the top and bottom of what is
+/// visible — that would cut the outline of a card touching that edge (e.g. the
+/// first card of a day). So allow a few pixels more on a side where the card is
+/// fully shown; where a card is scrolled partly out of view, clip as usual, so its
+/// outline can't spill over the column header.
+fn outline_painter(ui: &Ui, card: Rect) -> egui::Painter {
+    const ROOM: f32 = 3.0;
+    let view = ui.clip_rect();
+    let mut clip = view;
+    if card.top() >= view.top() - 0.5 {
+        clip.min.y -= ROOM;
+    }
+    if card.bottom() <= view.bottom() + 0.5 {
+        clip.max.y += ROOM;
+    }
+    // (`with_clip_rect` can only shrink the clip; growing it needs `set_clip_rect`.
+    // Safe here: the room is the gap around the list, inside its own column.)
+    let mut painter = ui.painter().clone();
+    painter.set_clip_rect(clip);
+    painter
+}
+
 /// A card with click (edit), drag (move / Ctrl = copy) and right-click (menu) handling.
 pub fn card_ui(
     ui: &mut Ui,
@@ -237,9 +261,10 @@ pub fn card_ui(
         .inner;
 
     let mut resp = ui.interact(rect, Id::unique(("card", card.id)), Sense::click_and_drag());
+    let outline = outline_painter(ui, rect);
     if vs.dragging.is_none() {
         if resp.hovered() {
-            ui.painter().rect_stroke(
+            outline.rect_stroke(
                 rect,
                 6,
                 Stroke::new(1.5, ACCENT.gamma_multiply(0.6)),
@@ -255,8 +280,7 @@ pub fn card_ui(
         ui.scroll_to_rect(rect, Some(Align::Center));
     }
     if hit || vs.editing == Some(card.id) {
-        ui.painter()
-            .rect_stroke(rect, 6, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
+        outline.rect_stroke(rect, 6, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
     }
 
     if resp.drag_started() {

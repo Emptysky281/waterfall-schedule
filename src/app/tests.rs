@@ -949,3 +949,195 @@ fn note_box_shrinks_again_when_line_breaks_are_deleted() {
         "and stays at the bottom of the column, no gap below: {tall:?} -> {short:?}"
     );
 }
+
+// ----- card outline --------------------------------------------------------------------
+
+/// The blue 2 px outline drawn around the edited (or search-matching) card:
+/// (card rect, clip rect) for each one painted in the last frame.
+fn card_outlines(h: &Harness<'_, App>) -> Vec<(Rect, Rect)> {
+    use eframe::egui::{Shape, StrokeKind};
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|cs| match &cs.shape {
+            Shape::Rect(r)
+                if r.stroke.width == 2.0
+                    && r.stroke.color == crate::theme::ACCENT
+                    && r.stroke_kind == StrokeKind::Outside =>
+            {
+                Some((r.rect, cs.clip_rect))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_outline_fully_visible(h: &mut Harness<'_, App>, card_title: &str) {
+    h.get_by_label(card_title).click();
+    steps(h, 2);
+    assert!(h.state().editing.is_some());
+    let title = h.get_by_label(card_title).rect();
+    let (card, clip) = card_outlines(h)
+        .into_iter()
+        .find(|(r, _)| r.contains(title.center()))
+        .expect("outline drawn around the card");
+    let outline = card.expand(2.0);
+    assert!(clip.contains_rect(outline), "{card_title}: outline {outline:?} is clipped by {clip:?}");
+}
+
+#[test]
+fn outline_of_the_first_card_in_a_day_is_not_clipped() {
+    let mut h = harness();
+    assert_outline_fully_visible(&mut h, "周会"); // first card on 12-02
+}
+
+#[test]
+fn outline_of_a_card_in_the_first_pool_row_is_not_clipped() {
+    let mut h = harness();
+    assert_outline_fully_visible(&mut h, "咖啡");
+}
+
+#[test]
+fn outline_of_a_card_scrolled_half_out_stays_out_of_the_header() {
+    let mut h = long_day();
+    let at = center_of(&h, "长列表2");
+    wheel_down(&mut h, at);
+    let zone = h.state().overflow_zones[0];
+    // The first card whose title is (partly) visible: the one cut off at the top.
+    let (i, _) = (0..25)
+        .map(|i| (i, h.get_by_label(&format!("长列表{i}")).rect()))
+        .find(|(_, r)| r.bottom() > zone.top())
+        .unwrap();
+    h.state_mut().editing = Some(5 + i); // 长列表i has id 5 + i
+    steps(&mut h, 2);
+    let (card, clip) = card_outlines(&h)
+        .into_iter()
+        .find(|(r, _)| r.top() < zone.top() && r.bottom() > zone.top())
+        .expect("outline of a card cut off at the top of the list");
+    assert!(clip.top() >= zone.top() - 0.5, "outline of {card:?} may spill above the list: clip {clip:?}, list {zone:?}");
+}
+
+// ----- deleting --------------------------------------------------------------------------
+
+#[test]
+fn delete_button_deletes_in_one_click() {
+    let mut h = harness();
+    h.get_by_label("体检").click();
+    steps(&mut h, 3);
+    h.get_by_role_and_label(Role::Button, "删除").click();
+    steps(&mut h, 2);
+    assert!(h.state().data.card(2).is_none(), "deleted right away, no confirmation");
+    assert_eq!(h.state().editing, None, "editor closed");
+    assert!(h.state().status.contains("已删除「体检」"), "{}", h.state().status);
+}
+
+#[test]
+fn del_key_deletes_the_clicked_card() {
+    let mut h = harness();
+    h.get_by_label("周会").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().editing, Some(3));
+    h.key_press(Key::Delete);
+    steps(&mut h, 2);
+    assert!(h.state().data.card(3).is_none());
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![4]);
+    assert_eq!(h.state().editing, None);
+
+    ctrl(&mut h, Key::Z);
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![3, 4], "undo brings it back");
+}
+
+#[test]
+fn del_while_typing_only_deletes_text() {
+    let mut h = harness();
+    h.get_by_label("体检").click();
+    steps(&mut h, 3);
+    // Click into the title field, go to the start, press Del: deletes the first character.
+    let title_field = h
+        .get_all_by_value("体检")
+        .map(|n| n.rect())
+        .find(|r| r.width() > 200.0) // the editor's title input (not the card itself)
+        .expect("title field");
+    click_at(&mut h, title_field.center());
+    h.key_press(Key::Home);
+    h.step();
+    h.key_press(Key::Delete);
+    steps(&mut h, 2);
+    let card = h.state().data.card(2).expect("card is still there");
+    assert_eq!(card.title, "检");
+    assert_eq!(h.state().editing, Some(2));
+}
+
+#[test]
+fn del_with_no_card_selected_does_nothing() {
+    let mut h = harness();
+    h.key_press(Key::Delete);
+    steps(&mut h, 2);
+    assert_eq!(pool_ids(&h), vec![1, 2]);
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![3, 4]);
+}
+
+// ----- Ctrl+C copies the selected card ----------------------------------------------------
+
+/// Ctrl+C the way the real window delivers it (a clipboard event, not a key press).
+fn press_ctrl_c(h: &mut Harness<'_, App>) {
+    h.event(Event::Copy);
+    steps(h, 2);
+}
+
+#[test]
+fn ctrl_c_copies_the_clicked_card_right_after_it() {
+    let mut h = harness_with(|d| {
+        let c = d.card_mut(3).unwrap();
+        c.priority = Some(2);
+        c.detail = "10:00".into();
+        c.color = crate::model::TEAL;
+    });
+    h.get_by_label("周会").click();
+    steps(&mut h, 2);
+    press_ctrl_c(&mut h);
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![3, 5, 4], "copy right after the original, same day");
+    let (orig, copy) = (h.state().data.card(3).unwrap().clone(), h.state().data.card(5).unwrap());
+    assert_eq!((&copy.title, &copy.detail, copy.color, copy.priority), (&orig.title, &orig.detail, orig.color, orig.priority));
+    assert_eq!(h.state().editing, Some(5), "the copy is now selected");
+    assert!(h.state().status.contains("已复制一张「周会」"), "{}", h.state().status);
+
+    ctrl(&mut h, Key::Z);
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![3, 4], "undoable");
+}
+
+#[test]
+fn ctrl_c_in_the_card_pool_and_twice_in_a_row() {
+    let mut h = harness();
+    h.get_by_label("咖啡").click();
+    steps(&mut h, 2);
+    press_ctrl_c(&mut h);
+    // A plain Ctrl+C key press works as well.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::C);
+    steps(&mut h, 2);
+    assert_eq!(pool_ids(&h), vec![1, 5, 6, 2], "both copies in the card pool, after the original");
+    assert_eq!(h.state().data.card(6).unwrap().title, "咖啡");
+}
+
+#[test]
+fn ctrl_c_while_typing_copies_text_not_the_card() {
+    let mut h = harness();
+    h.get_by_label("体检").click();
+    steps(&mut h, 3);
+    let title_field = h
+        .get_all_by_value("体检")
+        .map(|n| n.rect())
+        .find(|r| r.width() > 200.0)
+        .expect("title field");
+    click_at(&mut h, title_field.center());
+    press_ctrl_c(&mut h);
+    assert_eq!(pool_ids(&h), vec![1, 2], "no card copied");
+}
+
+#[test]
+fn ctrl_c_with_no_card_selected_does_nothing() {
+    let mut h = harness();
+    press_ctrl_c(&mut h);
+    assert_eq!(pool_ids(&h), vec![1, 2]);
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![3, 4]);
+}
