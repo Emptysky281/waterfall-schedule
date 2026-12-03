@@ -69,7 +69,14 @@
 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
 | `Esc` | 取消拖动、关闭编辑窗口、清空搜索 |
 
-## 构建
+## 下载
+
+到 [Releases](https://github.com/Emptysky281/waterfall-schedule/releases/latest) 下载 `waterfall-schedule-*-windows-x64.zip`，解压后运行 `waterfall_schedule.exe`，不需要安装。
+
+- 建议解压到一个固定的文件夹（例如 `D:\Tools\瀑布日程\`）：日程数据和备份都保存在 exe 旁边
+- 程序没有数字签名，第一次运行时 Windows 可能提示「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」
+
+## 从源码构建
 
 需要 [Rust](https://rustup.rs/) 1.88 或更新版本。
 
