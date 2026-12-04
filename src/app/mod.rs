@@ -46,14 +46,28 @@ pub struct App {
     /// Direction and start time (egui input time) of hovering over a week button while dragging.
     nav_dwell: Option<(i64, f64)>,
 
+    /// The card open in the editor (double click). Always also selected.
     editing: Option<u64>,
-    /// Counts editor openings, to tell if a click opened (another) card this frame.
-    editor_opens: u64,
+    /// The highlighted cards (click, Ctrl+click, box selection); right-click
+    /// actions, Ctrl+C, Del and dragging act on all of them.
+    selection: Vec<u64>,
+    /// The cards being dragged (all selected ones if the dragged card was selected).
+    drag_group: Vec<u64>,
+    /// Box selection in progress: where it started, and the selection before it
+    /// (Ctrl+drag adds to that).
+    marquee: Option<Marquee>,
+    /// Where each card was drawn last frame (for box selection).
+    card_rects: Vec<(u64, Rect)>,
+    /// Whether the card pool's list overflowed last frame.
+    pool_overflows: bool,
+    /// Counts selections (incl. opening the editor), to tell whether a click
+    /// selected a card this frame.
+    selection_changes: u64,
     focus_editor: bool,
     /// Custom color dialog for this date column.
     day_color_dialog: Option<Date>,
-    /// "Move to date" dialog: card id and the chosen date.
-    move_dialog: Option<(u64, Date)>,
+    /// "Move to date" dialog: the cards and the chosen date.
+    move_dialog: Option<(Vec<u64>, Date)>,
     quick_title: String,
     /// Global search query (toolbar).
     search: String,
@@ -106,7 +120,12 @@ impl App {
             nav_rects: [Rect::NOTHING; 2],
             nav_dwell: None,
             editing: None,
-            editor_opens: 0,
+            selection: Vec::new(),
+            drag_group: Vec::new(),
+            marquee: None,
+            card_rects: Vec::new(),
+            pool_overflows: false,
+            selection_changes: 0,
             focus_editor: false,
             day_color_dialog: None,
             move_dialog: None,
@@ -266,10 +285,57 @@ impl App {
         self.data.new_card(loc, title, today)
     }
 
+    /// Select (highlight) a card. Selecting another card closes the editor:
+    /// editing takes a double click.
+    fn select(&mut self, id: u64) {
+        self.selection_changes += 1;
+        if self.editing.is_some_and(|e| e != id) {
+            self.editing = None;
+        }
+        self.selection = vec![id];
+    }
+
+    /// Ctrl+click: add the card to the selection, or take it out.
+    fn toggle_select(&mut self, id: u64) {
+        self.selection_changes += 1;
+        self.editing = None;
+        if let Some(i) = self.selection.iter().position(|&s| s == id) {
+            self.selection.remove(i);
+        } else {
+            self.selection.push(id);
+        }
+    }
+
+    fn set_selection(&mut self, ids: Vec<u64>) {
+        if ids.len() != 1 || self.editing != ids.first().copied() {
+            self.editing = None;
+        }
+        self.selection = ids;
+    }
+
     fn open_editor(&mut self, id: u64, focus: bool) {
-        self.editor_opens += 1;
+        self.selection_changes += 1;
         self.editing = Some(id);
+        self.selection = vec![id];
         self.focus_editor = focus;
+    }
+
+    /// The cards an action on `id` applies to: the whole selection if `id` is
+    /// part of it, otherwise just `id`.
+    fn targets(&self, id: u64) -> Vec<u64> {
+        if self.selection.contains(&id) {
+            self.data.in_display_order(&self.selection)
+        } else {
+            vec![id]
+        }
+    }
+
+    fn move_cards_to_day(&mut self, ids: &[u64], date: Date) {
+        if self.data.move_cards(ids, Loc::Day(date), usize::MAX) {
+            self.changed(EditKind::Discrete);
+            let what = if ids.len() > 1 { format!("{} 张卡片", ids.len()) } else { String::new() };
+            self.set_status(format!("已把{what}移到 {}", dates::month_day_weekday(date)));
+        }
     }
 
     // ----- the frame -----------------------------------------------------------
@@ -285,15 +351,27 @@ impl App {
         // Decided before the UI runs: did this frame's click land on the main window
         // (not on a dialog or popup)? Used to close the card editor at the end.
         let main_ui_click = main_ui_clicked(&ctx);
-        let editor_opens_before = self.editor_opens;
+        let selection_changes_before = self.selection_changes;
 
         let search = self.search.trim().to_lowercase();
         let (pointer, ctrl) = ctx.input(|i| (i.pointer.latest_pos(), i.modifiers.command));
+        // Cards deleted elsewhere (undo, …) drop out of the selection.
+        self.selection.retain(|&id| self.data.card(id).is_some());
+        let selection = self.selection.clone();
+        let drag_group = self.drag_group.clone();
+        let scroll_zones = self.overflow_zones.clone();
+        let card_rects = std::cell::RefCell::new(Vec::new());
         let vs = ViewState {
             today,
             dragging: self.dragging,
             copy_drag: self.dragging.is_some() && ctrl,
-            editing: self.editing,
+            selection: &selection,
+            selection_all_done: selection
+                .iter()
+                .all(|&id| self.data.card(id).is_some_and(|c| c.done)),
+            drag_group: &drag_group,
+            scroll_zones: &scroll_zones,
+            card_rects: &card_rects,
             pointer,
             note_open: self.note_open,
             // One-shot requests: consumed by this frame.
@@ -316,15 +394,18 @@ impl App {
         self.day_color_dialog(&ctx);
         self.search_popup(&ctx, pointer);
 
+        self.card_rects = card_rects.take(); // (`vs` still borrows the cell)
         if !actions.is_empty() {
             self.apply_actions(actions);
         }
         self.handle_drag(&ctx, vs, drop);
+        self.marquee_update(&ctx);
         if main_ui_click {
-            // Clicking anywhere else closes the editor — unless the click opened a
-            // card (then the editor simply switches to it, without flicker).
-            if self.editor_opens == editor_opens_before {
+            // Clicking anywhere else deselects and closes the editor — unless the
+            // click was on a card (then that card got selected / opened instead).
+            if self.selection_changes == selection_changes_before {
                 self.editing = None;
+                self.selection.clear();
             }
             self.day_color_dialog = None;
         }
@@ -362,17 +443,26 @@ impl App {
             self.redo();
             ctx.request_repaint();
         }
-        // Del deletes the selected card (the one open in the editor). Not while
-        // typing: then Del deletes text (we returned above).
-        if let Some(id) = self.editing
+        // Esc: the editor closes itself; with only a selection, Esc deselects.
+        if self.editing.is_none()
+            && !self.selection.is_empty()
+            && self.marquee.is_none()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.selection.clear();
+            ctx.request_repaint();
+        }
+        // Del deletes the selected cards. Not while typing: then Del deletes text
+        // (we returned above).
+        if let Some(&id) = self.selection.first()
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
         {
             self.apply_actions(vec![Action::Delete(id)]);
             ctx.request_repaint();
         }
-        // Ctrl+C copies the selected card. The window layer delivers Ctrl+C as a
+        // Ctrl+C copies the selected cards. The window layer delivers Ctrl+C as a
         // clipboard `Event::Copy`, not as a key press (a key press is accepted too).
-        if let Some(id) = self.editing
+        if !self.selection.is_empty()
             && ctx.input_mut(|i| {
                 match i.events.iter().position(|e| matches!(e, egui::Event::Copy)) {
                     Some(pos) => {
@@ -383,35 +473,60 @@ impl App {
                 }
             })
         {
-            self.copy_selected(id);
+            let ids = self.data.in_display_order(&self.selection);
+            self.copy_selected(&ids);
             ctx.request_repaint();
         }
     }
 
-    /// Ctrl+C: an exact copy right after the card, in the same day or the card pool.
-    /// The copy becomes the selected card, so pressing Ctrl+C again makes another.
-    fn copy_selected(&mut self, id: u64) {
-        let Some(new_id) = self.data.duplicate(id) else { return };
+    /// Ctrl+C: an exact copy right after each card, in the same day or the card
+    /// pool. The copies become the selection (and a single copy the edited card,
+    /// if the editor is open), so pressing Ctrl+C again makes more.
+    fn copy_selected(&mut self, ids: &[u64]) {
+        let new_ids = self.data.duplicate_cards(ids);
+        let Some(&last) = new_ids.last() else { return };
         self.changed(EditKind::Discrete);
-        self.open_editor(new_id, false);
-        self.scroll_to_card = Some(new_id); // in case it lands below a long day's fold
-        let title = self.data.card(new_id).map_or("", |c| c.display_title()).to_owned();
-        self.set_status(format!("已复制一张「{title}」，Ctrl+Z 可撤销"));
+        if self.editing.is_some() && new_ids.len() == 1 {
+            self.open_editor(last, false);
+        } else {
+            self.set_selection(new_ids.clone());
+        }
+        self.scroll_to_card = Some(last); // in case it lands below a long day's fold
+        let msg = if new_ids.len() == 1 {
+            let title = self.data.card(last).map_or("", |c| c.display_title()).to_owned();
+            format!("已复制一张「{title}」，Ctrl+Z 可撤销")
+        } else {
+            format!("已复制 {} 张卡片，Ctrl+Z 可撤销", new_ids.len())
+        };
+        self.set_status(msg);
     }
 
     fn apply_actions(&mut self, actions: Vec<Action>) {
         for action in actions {
             match action {
+                Action::Select(id) => self.select(id),
+                Action::ToggleSelect(id) => self.toggle_select(id),
                 Action::Edit(id) => self.open_editor(id, false),
-                Action::StartDrag(id) => self.dragging = Some(id),
+                Action::StartDrag(id) => {
+                    self.drag_group = self.targets(id);
+                    self.dragging = Some(id);
+                }
                 Action::ToggleDone(id) => {
-                    if let Some(c) = self.data.card_mut(id) {
-                        c.done = !c.done;
-                        self.changed(EditKind::Discrete);
+                    // A group: all done, unless all already are (then all not done).
+                    let ids = self.targets(id);
+                    let all_done = ids.iter().all(|&i| self.data.card(i).is_some_and(|c| c.done));
+                    for &i in &ids {
+                        if let Some(c) = self.data.card_mut(i) {
+                            c.done = !all_done;
+                        }
                     }
+                    self.changed(EditKind::Discrete);
                 }
                 Action::Duplicate(id) => {
-                    if let Some(new_id) = self.data.duplicate(id) {
+                    if self.selection.contains(&id) && self.selection.len() > 1 {
+                        let ids = self.targets(id);
+                        self.copy_selected(&ids);
+                    } else if let Some(new_id) = self.data.duplicate(id) {
                         if self.editing == Some(id) {
                             self.open_editor(new_id, true);
                         }
@@ -419,31 +534,38 @@ impl App {
                     }
                 }
                 Action::ToPool(id) => {
-                    if self.data.move_card(id, Loc::Pool, usize::MAX) {
+                    let ids = self.targets(id);
+                    if self.data.move_cards(&ids, Loc::Pool, usize::MAX) {
                         self.changed(EditKind::Discrete);
                     }
                 }
                 Action::Delete(id) => {
-                    if let Some(card) = self.data.delete(id) {
+                    let ids = self.targets(id);
+                    let title = self.data.card(id).map(|c| c.display_title().to_owned());
+                    let n = self.data.delete_cards(&ids);
+                    if n > 0 {
                         self.changed(EditKind::Discrete);
-                        self.set_status(format!("已删除「{}」，Ctrl+Z 可撤销", card.display_title()));
+                        let msg = match (n, title) {
+                            (1, Some(t)) => format!("已删除「{t}」，Ctrl+Z 可撤销"),
+                            _ => format!("已删除 {n} 张卡片，Ctrl+Z 可撤销"),
+                        };
+                        self.set_status(msg);
                     }
-                    if self.editing == Some(id) {
+                    if self.editing.is_some_and(|e| ids.contains(&e)) {
                         self.editing = None;
                     }
+                    self.selection.retain(|s| !ids.contains(s));
                 }
                 Action::MoveTo(id, date) => {
-                    if self.data.move_card(id, Loc::Day(date), usize::MAX) {
-                        self.changed(EditKind::Discrete);
-                        self.set_status(format!("已移到 {}", dates::month_day_weekday(date)));
-                    }
+                    let ids = self.targets(id);
+                    self.move_cards_to_day(&ids, date);
                 }
                 Action::PickDate(id) => {
                     let date = match self.data.locate(id) {
                         Some((Loc::Day(d), _)) => d,
                         _ => self.today(),
                     };
-                    self.move_dialog = Some((id, date));
+                    self.move_dialog = Some((self.targets(id), date));
                 }
                 Action::NewIn(loc) => {
                     let id = self.new_card(loc, String::new());
@@ -489,8 +611,10 @@ impl App {
     fn handle_drag(&mut self, ctx: &egui::Context, vs: ViewState<'_>, drop: Option<DropTarget>) {
         let Some(id) = self.dragging else {
             self.nav_dwell = None;
+            self.drag_group.clear();
             return;
         };
+        let group = if self.drag_group.is_empty() { vec![id] } else { self.drag_group.clone() };
 
         let (released, down, escape, copy, time) = ctx.input(|i| {
             (
@@ -504,21 +628,28 @@ impl App {
         if escape {
             self.dragging = None;
             self.nav_dwell = None;
+            self.drag_group.clear();
             return;
         }
         if released || !down {
             if let Some(t) = drop {
                 if copy {
-                    if self.data.copy_card(id, t.loc, t.index).is_some() {
+                    let new_ids = self.data.copy_cards(&group, t.loc, t.index);
+                    if !new_ids.is_empty() {
                         self.changed(EditKind::Discrete);
-                        self.set_status("已复制一张");
+                        self.set_status(if new_ids.len() == 1 {
+                            "已复制一张".to_owned()
+                        } else {
+                            format!("已复制 {} 张卡片", new_ids.len())
+                        });
                     }
-                } else if self.data.move_card(id, t.loc, t.index) {
+                } else if self.data.move_cards(&group, t.loc, t.index) {
                     self.changed(EditKind::Discrete);
                 }
             }
             self.dragging = None;
             self.nav_dwell = None;
+            self.drag_group.clear();
             return;
         }
 
@@ -554,6 +685,18 @@ impl App {
                 .show(ctx, |ui| {
                     ui.multiply_opacity(0.9);
                     let rect = paint_card(ui, card, COL_W, false);
+                    if group.len() > 1 {
+                        // A count badge for a group.
+                        let center = rect.left_top() + Vec2::new(2.0, 2.0);
+                        ui.painter().circle_filled(center, 11.0, ACCENT);
+                        ui.painter().text(
+                            center,
+                            egui::Align2::CENTER_CENTER,
+                            group.len().to_string(),
+                            egui::FontId::proportional(12.0),
+                            egui::Color32::WHITE,
+                        );
+                    }
                     if copy {
                         ui.painter().text(
                             rect.right_top() + Vec2::new(-6.0, 4.0),
@@ -577,6 +720,68 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
+    }
+}
+
+/// A box selection being drawn.
+#[derive(Clone, Debug)]
+struct Marquee {
+    origin: egui::Pos2,
+    /// The selection when it started; with Ctrl the box adds to it.
+    base: Vec<u64>,
+    additive: bool,
+}
+
+impl App {
+    /// Start / stop a box selection from a drag on the background of a panel.
+    fn marquee_input(&mut self, background: &egui::Response) {
+        if background.drag_started() && self.dragging.is_none() {
+            let (origin, additive) = background
+                .ctx
+                .input(|i| (i.pointer.press_origin(), i.modifiers.command));
+            if let Some(origin) = origin {
+                self.editing = None;
+                self.marquee = Some(Marquee {
+                    origin,
+                    base: if additive { self.selection.clone() } else { Vec::new() },
+                    additive,
+                });
+            }
+        }
+    }
+
+    /// Update the selection from the box, draw it, and end it when released.
+    fn marquee_update(&mut self, ctx: &egui::Context) {
+        let Some(m) = self.marquee.clone() else { return };
+        let (pointer, down, escape) =
+            ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.key_pressed(Key::Escape)));
+        if escape {
+            self.selection = m.base;
+            self.marquee = None;
+            return;
+        }
+        let Some(p) = pointer else { return };
+        let rect = Rect::from_two_pos(m.origin, p);
+        let mut selection = m.base.clone();
+        for &(id, r) in &self.card_rects {
+            if r.intersects(rect) && !selection.contains(&id) {
+                selection.push(id);
+            }
+        }
+        self.selection = self.data.in_display_order(&selection);
+        if !down {
+            self.marquee = None;
+            self.selection_changes += 1; // not a "click on empty space"
+            let n = self.selection.len();
+            if n > 1 || (m.additive && n > 0) {
+                self.set_status(format!("已选中 {n} 张卡片 · 右键、拖动、Ctrl+C、Del 对它们一起生效"));
+            }
+            return;
+        }
+        let painter = ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::unique("marquee")));
+        painter.rect_filled(rect, 2, ACCENT.gamma_multiply(0.12));
+        painter.rect_stroke(rect, 2, egui::Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+        ctx.request_repaint();
     }
 }
 

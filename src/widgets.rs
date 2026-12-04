@@ -8,12 +8,15 @@ use jiff::civil::Date;
 
 use crate::dates::{self, days};
 use crate::model::{Card, Loc, PRESETS, PRIORITIES, Rgb};
-use crate::theme::{ACCENT, DANGER, color32, mix, preview, priority_color, text_on};
+use crate::theme::{ACCENT, DANGER, card_base, card_shadow, color32, mix, preview, priority_color, text_on};
 
 /// Inner width of a date column (= width of the cards in it).
 pub const COL_W: f32 = 210.0;
 /// Width of cards in the card pool.
 pub const POOL_CARD_W: f32 = 210.0;
+/// Corner radius of cards.
+const CARD_RADIUS: u8 = 8;
+
 /// Size of the priority badge in a card's top-right corner.
 const BADGE: Vec2 = Vec2::new(24.0, 18.0);
 
@@ -27,7 +30,18 @@ pub struct ViewState<'a> {
     pub dragging: Option<u64>,
     /// Ctrl is held while dragging: dropping makes a copy.
     pub copy_drag: bool,
-    pub editing: Option<u64>,
+    /// Selected cards (click / Ctrl+click / box selection): blue outline;
+    /// right-click actions, Ctrl+C, Del and dragging act on all of them.
+    pub selection: &'a [u64],
+    /// Whether every selected card is done (for the 标记为完成 menu item).
+    pub selection_all_done: bool,
+    /// The cards being dragged (the selection, if the dragged card is in it).
+    pub drag_group: &'a [u64],
+    /// Visible card areas of days with more cards than fit, from last frame:
+    /// only there does dragging near an edge scroll the list.
+    pub scroll_zones: &'a [Rect],
+    /// Where each card was drawn this frame (for box selection).
+    pub card_rects: &'a std::cell::RefCell<Vec<(u64, Rect)>>,
     pub pointer: Option<Pos2>,
     /// Day whose (empty) note editor was opened with the 备注 button.
     pub note_open: Option<Date>,
@@ -50,6 +64,11 @@ pub struct DropTarget {
 /// Things the widgets ask the app to do once the frame's UI is built.
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
+    /// Single click: select (highlight) only this card.
+    Select(u64),
+    /// Ctrl+click: add the card to the selection, or take it out.
+    ToggleSelect(u64),
+    /// Double click (or 编辑 in the menu): open the card editor.
     Edit(u64),
     StartDrag(u64),
     ToggleDone(u64),
@@ -72,13 +91,20 @@ pub enum Action {
 /// Paint a card (no interaction). Returns the card rectangle.
 pub fn paint_card(ui: &mut Ui, card: &Card, width: f32, overdue: bool) -> Rect {
     let accent = color32(card.color);
-    let base = ui.visuals().extreme_bg_color;
-    let dark = ui.visuals().dark_mode;
-    let fill = mix(base, accent, if dark { 0.20 } else { 0.10 });
+    let visuals = ui.visuals().clone();
+    let base = card_base(&visuals);
+    let dark = visuals.dark_mode;
+    // A light tint of the card's color; done cards fade toward plain.
+    let tint = match (card.done, dark) {
+        (true, _) => 0.06,
+        (false, true) => 0.15,
+        (false, false) => 0.10,
+    };
+    let fill = mix(base, accent, tint);
     let stroke = if overdue {
         Stroke::new(1.5, DANGER)
     } else {
-        Stroke::new(1.0, mix(base, accent, if dark { 0.55 } else { 0.40 }))
+        Stroke::new(1.0, mix(base, accent, if dark { 0.32 } else { 0.30 }))
     };
 
     let rect = ui
@@ -86,7 +112,8 @@ pub fn paint_card(ui: &mut Ui, card: &Card, width: f32, overdue: bool) -> Rect {
             Frame::new()
                 .fill(fill)
                 .stroke(stroke)
-                .corner_radius(6)
+                .corner_radius(CARD_RADIUS)
+                .shadow(card_shadow(&visuals))
                 .inner_margin(Margin {
                     left: 13,
                     right: 8,
@@ -98,7 +125,7 @@ pub fn paint_card(ui: &mut Ui, card: &Card, width: f32, overdue: bool) -> Rect {
                     ui.set_width(inner_w);
                     // (`strong` would override `weak`, so done cards don't use it.)
                     let text = if card.done {
-                        RichText::new(format!("✔ {}", card.display_title()))
+                        RichText::new(format!("✓ {}", card.display_title()))
                             .strikethrough()
                             .weak()
                     } else {
@@ -140,16 +167,17 @@ pub fn paint_card(ui: &mut Ui, card: &Card, width: f32, overdue: bool) -> Rect {
         })
         .inner;
 
-    let strip = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 5.0, rect.max.y));
+    let strip = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 4.0, rect.max.y));
+    let strip_color = if card.done { mix(base, accent, 0.5) } else { accent };
     ui.painter().rect_filled(
         strip,
         CornerRadius {
-            nw: 6,
-            sw: 6,
+            nw: CARD_RADIUS,
+            sw: CARD_RADIUS,
             ne: 0,
             se: 0,
         },
-        accent,
+        strip_color,
     );
     rect
 }
@@ -209,7 +237,7 @@ pub fn priority_choice(ui: &mut Ui, priority: &mut Option<u8>) -> bool {
     changed
 }
 
-/// A painter for outlines drawn just outside a card (hover, editing, search hit).
+/// A painter for outlines drawn just outside a card (hover, selected, search hit).
 ///
 /// Cards sit in vertical scroll areas, which clip at the top and bottom of what is
 /// visible — that would cut the outline of a card touching that edge (e.g. the
@@ -247,7 +275,8 @@ pub fn card_ui(
     let hit = searching
         && (card.matches(vs.search)
             || matches!(loc, Loc::Day(d) if dates::search_text(d).contains(vs.search)));
-    let being_moved = vs.dragging == Some(card.id) && !vs.copy_drag;
+    let being_moved = vs.dragging.is_some() && vs.drag_group.contains(&card.id) && !vs.copy_drag;
+    let selected = vs.selection.contains(&card.id);
 
     let rect = ui
         .scope(|ui| {
@@ -266,7 +295,7 @@ pub fn card_ui(
         if resp.hovered() {
             outline.rect_stroke(
                 rect,
-                6,
+                CARD_RADIUS,
                 Stroke::new(1.5, ACCENT.gamma_multiply(0.6)),
                 StrokeKind::Outside,
             );
@@ -279,21 +308,38 @@ pub fn card_ui(
     if vs.scroll_to_card == Some(card.id) {
         ui.scroll_to_rect(rect, Some(Align::Center));
     }
-    if hit || vs.editing == Some(card.id) {
-        outline.rect_stroke(rect, 6, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
+    if hit || selected {
+        outline.rect_stroke(rect, CARD_RADIUS, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
+    }
+
+    // Visible part only: a card scrolled out of view can't be box-selected.
+    let visible = rect.intersect(ui.clip_rect());
+    if visible.is_positive() {
+        vs.card_rects.borrow_mut().push((card.id, visible));
     }
 
     if resp.drag_started() {
         actions.push(Action::StartDrag(card.id));
     }
-    if resp.clicked() {
+    // Single click selects; double click opens the editor. (The first click of a
+    // double click has already selected it.) Ctrl+click adds to / removes from
+    // the selection.
+    let ctrl = ui.input(|i| i.modifiers.command);
+    if resp.double_clicked() && !ctrl {
         actions.push(Action::Edit(card.id));
+    } else if resp.clicked() {
+        actions.push(if ctrl { Action::ToggleSelect(card.id) } else { Action::Select(card.id) });
     }
 
+    // With several cards selected, the menu of one of them acts on all of them.
     let id = card.id;
-    let done = card.done;
+    let group = if selected && vs.selection.len() > 1 { vs.selection.len() } else { 1 };
+    let done = if group > 1 { vs.selection_all_done } else { card.done };
     resp.context_menu(|ui| {
-        if ui.button("编辑").clicked() {
+        if group > 1 {
+            ui.label(RichText::new(format!("已选中 {group} 张卡片")).small().weak());
+            ui.separator();
+        } else if ui.button("编辑").clicked() {
             actions.push(Action::Edit(id));
             ui.close();
         }
@@ -302,7 +348,8 @@ pub fn card_ui(
             actions.push(Action::ToggleDone(id));
             ui.close();
         }
-        if ui.button("复制一张").clicked() {
+        let dup = if group > 1 { format!("复制这 {group} 张") } else { "复制一张".to_owned() };
+        if ui.button(dup).clicked() {
             actions.push(Action::Duplicate(id));
             ui.close();
         }
@@ -330,12 +377,13 @@ pub fn card_ui(
                 ui.close();
             }
         });
-        if loc != Loc::Pool && ui.button("移回卡片栏").clicked() {
+        if (loc != Loc::Pool || group > 1) && ui.button("移回卡片栏").clicked() {
             actions.push(Action::ToPool(id));
             ui.close();
         }
         ui.separator();
-        if ui.button(RichText::new("删除").color(DANGER)).clicked() {
+        let del = if group > 1 { format!("删除这 {group} 张") } else { "删除".to_owned() };
+        if ui.button(RichText::new(del).color(DANGER)).clicked() {
             actions.push(Action::Delete(id));
             ui.close();
         }
@@ -405,14 +453,20 @@ pub fn color_choice(ui: &mut Ui, color: &mut Rgb) -> bool {
 }
 
 /// While dragging, scroll the enclosing ScrollArea when the pointer nears its edges.
-pub fn edge_autoscroll(ui: &Ui, pointer: Option<Pos2>, horizontal: bool, vertical: bool) {
+///
+/// `view` is the visible area of that ScrollArea. (Not `ui.clip_rect()`: for a list
+/// that fits without scrolling, that is the whole date area — then every day's list
+/// would think the pointer is at its edge and keep nudging itself, which made the
+/// last cards of all days flicker.)
+pub fn edge_autoscroll(ui: &Ui, view: Rect, pointer: Option<Pos2>, horizontal: bool, vertical: bool) {
     const ZONE: f32 = 48.0;
     const SPEED: f32 = 14.0;
     let Some(p) = pointer else { return };
-    let r = ui.clip_rect();
+    let r = view;
     if !r.contains(p) {
         return;
     }
+
     let speed = |dist: f32| SPEED * (1.0 - (dist / ZONE).clamp(0.0, 1.0));
     let mut d = Vec2::ZERO;
     if horizontal {
@@ -430,8 +484,16 @@ pub fn edge_autoscroll(ui: &Ui, pointer: Option<Pos2>, horizontal: bool, vertica
         }
     }
     if d != Vec2::ZERO {
+        #[cfg(test)]
+        AUTOSCROLL_CALLS.with(|c| c.set(c.get() + 1));
         ui.scroll_with_delta(d);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often `edge_autoscroll` asked a list to scroll (tests only).
+    pub static AUTOSCROLL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Over the date area the mouse wheel scrolls left/right (egui's default is up/down).
@@ -460,4 +522,68 @@ pub fn wheel_scrolls_sideways(ui: &Ui, vertical_zones: &[Rect]) {
             i.smooth_scroll_delta = Vec2::new(d.y * speed, 0.0);
         }
     });
+}
+
+/// One of our dialog windows (card editor, settings, …): no egui title bar, but our
+/// own header — the title centered over the whole width, a close button on the
+/// right. (egui centers its title only in the space left of its close button.)
+/// The window can still be dragged by its background.
+///
+/// Returns what `add_contents` returned (if the window was shown) and whether the
+/// close button was clicked.
+pub fn dialog<R>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (Option<R>, bool) {
+    let mut close = false;
+    // First time: centered on the screen (after that egui remembers where it was moved).
+    let center = ctx.content_rect().center();
+    let shown = egui::Window::new(title)
+        .id(Id::unique(id))
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(center)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(width)
+        .show(ctx, |ui| {
+            close = dialog_header(ui, title);
+            add_contents(ui)
+        });
+    (shown.and_then(|r| r.inner), close)
+}
+
+/// Centered title + close button, then a separator. Returns true if close was clicked.
+fn dialog_header(ui: &mut Ui, title: &str) -> bool {
+    let visuals = ui.visuals().clone();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, title));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        title,
+        egui::FontId::proportional(15.5),
+        visuals.strong_text_color(),
+    );
+
+    let close_rect = Rect::from_center_size(Pos2::new(rect.right() - 11.0, rect.center().y), Vec2::splat(22.0));
+    let close = ui.interact(close_rect, ui.scope_id().with("dialog_close"), Sense::click());
+    close.widget_info(|| WidgetInfo::labeled(Role::Button, true, "关闭"));
+    let hovered = close.hovered();
+    if hovered {
+        ui.painter().rect_filled(close_rect, 6, visuals.widgets.hovered.weak_bg_fill);
+    }
+    let color = if hovered { visuals.strong_text_color() } else { visuals.weak_text_color() };
+    let (c, d) = (close_rect.center(), 4.5);
+    let stroke = Stroke::new(1.5, color);
+    ui.painter().line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], stroke);
+    ui.painter().line_segment([c + Vec2::new(-d, d), c + Vec2::new(d, -d)], stroke);
+
+    ui.add_space(2.0);
+    ui.separator();
+    ui.add_space(4.0);
+    close.on_hover_text("关闭（Esc）").clicked()
 }

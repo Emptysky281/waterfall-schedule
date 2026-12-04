@@ -322,6 +322,8 @@ impl Data {
 
     /// Move a card so that it ends up before the element currently at `index`
     /// in the target list (`index >= len` means append). Returns true if anything changed.
+    /// (The app moves cards with [`Self::move_cards`]; this single-card form is for tests.)
+    #[cfg(test)]
     /// The card keeps its color.
     pub fn move_card(&mut self, id: u64, to: Loc, mut index: usize) -> bool {
         let Some((from, i)) = self.locate(id) else {
@@ -364,6 +366,70 @@ impl Data {
         let new_id = copy.id;
         self.list_mut(loc).insert(i + 1, copy);
         Some(new_id)
+    }
+
+    /// Card ids sorted by where they are shown: card pool first, then by date,
+    /// each in list order. Unknown ids are dropped.
+    pub fn in_display_order(&self, ids: &[u64]) -> Vec<u64> {
+        let mut found: Vec<(u8, Date, usize, u64)> = ids
+            .iter()
+            .filter_map(|&id| {
+                let (loc, i) = self.locate(id)?;
+                Some(match loc {
+                    Loc::Pool => (0, Date::default(), i, id),
+                    Loc::Day(d) => (1, d, i, id),
+                })
+            })
+            .collect();
+        found.sort();
+        found.dedup();
+        found.into_iter().map(|(.., id)| id).collect()
+    }
+
+    /// Move several cards together so they end up, in display order, before the
+    /// element currently at `index` in `to` (`index >= len` appends). Returns
+    /// true if anything changed. Cards keep their colors.
+    pub fn move_cards(&mut self, ids: &[u64], to: Loc, index: usize) -> bool {
+        let ids = self.in_display_order(ids);
+        if ids.is_empty() {
+            return false;
+        }
+        let before = self.clone();
+        // Cards taken out of `to` in front of `index` shift the insertion point.
+        let target_before = self.list(to)[..index.min(self.list(to).len())]
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .count();
+        let cards: Vec<Card> = ids.iter().filter_map(|&id| self.delete(id)).collect();
+        let list = self.list_mut(to);
+        let at = (index - target_before.min(index)).min(list.len());
+        list.splice(at..at, cards);
+        *self != before
+    }
+
+    /// Copy several cards (fresh, not-done occurrences) into `to` at `index`,
+    /// in display order. Returns the new ids.
+    pub fn copy_cards(&mut self, ids: &[u64], to: Loc, index: usize) -> Vec<u64> {
+        let mut new_ids = Vec::new();
+        for (k, id) in self.in_display_order(ids).into_iter().enumerate() {
+            if let Some(new_id) = self.copy_card(id, to, index.saturating_add(k)) {
+                new_ids.push(new_id);
+            }
+        }
+        new_ids
+    }
+
+    /// An exact copy of each card, right after its original. Returns the new ids.
+    pub fn duplicate_cards(&mut self, ids: &[u64]) -> Vec<u64> {
+        self.in_display_order(ids)
+            .into_iter()
+            .filter_map(|id| self.duplicate(id))
+            .collect()
+    }
+
+    /// Delete several cards. Returns how many were deleted.
+    pub fn delete_cards(&mut self, ids: &[u64]) -> usize {
+        ids.iter().filter(|&&id| self.delete(id).is_some()).count()
     }
 
     pub fn delete(&mut self, id: u64) -> Option<Card> {
@@ -565,6 +631,49 @@ mod tests {
         })
         .unwrap();
         assert!(json.contains(r##""color":"#f0be14""##), "{json}");
+    }
+
+    #[test]
+    fn group_moves_keep_display_order() {
+        let mut d = sample(); // pool: 1 2 3
+        let mon = Loc::Day(date("2026-11-30"));
+        let tue = Loc::Day(date("2026-12-01"));
+        let x = d.add_card(mon, "x".into()); // 4
+        let y = d.add_card(tue, "y".into()); // 5
+        // Selected in a random order: moved in display order (pool, then by date).
+        assert!(d.move_cards(&[y, 3, 1], tue, 0));
+        assert_eq!(ids(d.list(tue)), vec![1, 3, y]);
+        assert_eq!(ids(&d.pool), vec![2]);
+        assert_eq!(ids(d.list(mon)), vec![x]);
+
+        // Within the same list: the index counts positions before the move.
+        // tue = [1, 3, y, z]; move 1 and 3 in front of z (index 3).
+        let z = d.add_card(tue, "z".into());
+        assert!(d.move_cards(&[1, 3], tue, 3));
+        assert_eq!(ids(d.list(tue)), vec![y, 1, 3, z]);
+        // Dropping them where they already are changes nothing.
+        assert!(!d.move_cards(&[1, 3], tue, 1));
+        assert!(!d.move_cards(&[], tue, 0));
+    }
+
+    #[test]
+    fn group_copy_duplicate_and_delete() {
+        let mut d = sample();
+        let day = Loc::Day(date("2026-12-03"));
+        d.card_mut(3).unwrap().done = true;
+        let copies = d.copy_cards(&[3, 1], day, 0);
+        assert_eq!(copies, vec![4, 5]);
+        assert_eq!(ids(d.list(day)), vec![4, 5]);
+        assert_eq!((d.card(4).unwrap().title.as_str(), d.card(5).unwrap().title.as_str()), ("a", "c"));
+        assert!(!d.card(5).unwrap().done, "copies start not done");
+        assert_eq!(ids(&d.pool), vec![1, 2, 3], "originals stay");
+
+        let dups = d.duplicate_cards(&[3, 1]);
+        assert_eq!(dups, vec![6, 7]);
+        assert_eq!(ids(&d.pool), vec![1, 6, 2, 3, 7], "each copy right after its original");
+
+        assert_eq!(d.delete_cards(&[6, 7, 99]), 2);
+        assert_eq!(ids(&d.pool), vec![1, 2, 3]);
     }
 
     #[test]

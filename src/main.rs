@@ -132,4 +132,5 @@ fn setup_style(ctx: &egui::Context) {
         .into();
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     });
+    theme::apply(ctx);
 }

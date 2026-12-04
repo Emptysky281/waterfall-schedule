@@ -25,6 +25,14 @@ fn harness_with(customize: impl FnOnce(&mut Data)) -> Harness<'static, App> {
 }
 
 fn build(customize: impl FnOnce(&mut Data), customize_app: impl FnOnce(&mut App)) -> Harness<'static, App> {
+    build_with_frame_time(customize, customize_app, None)
+}
+
+fn build_with_frame_time(
+    customize: impl FnOnce(&mut Data),
+    customize_app: impl FnOnce(&mut App),
+    frame_time: Option<f32>,
+) -> Harness<'static, App> {
     let mut data = Data::default();
     data.add_card(Loc::Pool, "咖啡".into());
     data.add_card(Loc::Pool, "体检".into());
@@ -41,8 +49,11 @@ fn build(customize: impl FnOnce(&mut Data), customize_app: impl FnOnce(&mut App)
     app.today_override = Some(date("2026-12-02"));
     app.data.settings.num_days = 14;
     customize_app(&mut app);
-    let mut h = Harness::builder()
-        .with_size(Vec2::new(1700.0, 900.0))
+    let mut builder = Harness::builder().with_size(Vec2::new(1700.0, 900.0));
+    if let Some(dt) = frame_time {
+        builder = builder.with_step_dt(dt);
+    }
+    let mut h = builder
         // The date-picker icon comes from a system emoji font, which the
         // headless context doesn't have; draw a box instead of panicking.
         .allow_missing_glyphs()
@@ -251,16 +262,81 @@ fn hovering_next_week_while_dragging_turns_the_page() {
 
 // ----- editor, context menu ---------------------------------------------------------
 
+/// Double-click a card (by its title): two clicks in two frames, 0.1 s apart.
+/// (A plain test step advances the clock by more than egui's 0.3 s double-click
+/// window, so the frame time is set explicitly. egui also only counts one click per
+/// frame, so the clicks can't share a frame.) Then let the editor window finish its
+/// sizing pass.
+fn double_click(h: &mut Harness<'_, App>, title: &str) {
+    let pos = center_of(h, title);
+    h.hover_at(pos);
+    h.step();
+    for _ in 0..2 {
+        let now = h.ctx.input(|i| i.time);
+        h.input_mut().time = Some(now + 0.1);
+        for pressed in [true, false] {
+            h.event(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        h.step();
+    }
+    // `RawInput` keeps an explicit time for later frames: move past the double-click
+    // window (so the next click is a fresh single click), then let the clock run again.
+    let now = h.ctx.input(|i| i.time);
+    h.input_mut().time = Some(now + 1.0);
+    h.step();
+    h.input_mut().time = None;
+    steps(h, 3);
+}
+
+/// Open a card in the editor (double click).
+fn open_card(h: &mut Harness<'_, App>, title: &str) {
+    double_click(h, title);
+    assert!(h.state().editing.is_some(), "editor opened for {title}");
+}
+
 #[test]
-fn click_opens_editor() {
+fn single_click_selects_and_double_click_opens_the_editor() {
     let mut h = harness();
     h.get_by_label("体检").click();
-    steps(&mut h, 2);
+    steps(&mut h, 3);
+    assert_eq!(h.state().selection, vec![2], "single click highlights the card");
+    assert_eq!(h.state().editing, None, "…but does not open the editor");
+    assert!(h.query_by_label("已完成").is_none());
+
+    double_click(&mut h, "体检");
     assert_eq!(h.state().editing, Some(2));
-    steps(&mut h, 2);
+    assert_eq!(h.state().selection, vec![2]);
     h.get_by_label("已完成").click();
     h.step();
     assert!(h.state().data.card(2).unwrap().done);
+}
+
+#[test]
+fn menu_edit_still_opens_the_editor() {
+    let mut h = harness();
+    h.get_by_label("咖啡").click_secondary();
+    steps(&mut h, 2);
+    h.get_by_label("编辑").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().editing, Some(1));
+}
+
+#[test]
+fn escape_closes_the_editor_then_deselects() {
+    let mut h = harness();
+    open_card(&mut h, "体检");
+    h.key_press(Key::Escape);
+    steps(&mut h, 2);
+    assert_eq!(h.state().editing, None, "first Esc closes the editor");
+    assert_eq!(h.state().selection, vec![2], "…the card stays highlighted");
+    h.key_press(Key::Escape);
+    steps(&mut h, 2);
+    assert_eq!(h.state().selection, Vec::<u64>::new(), "second Esc deselects");
 }
 
 #[test]
@@ -280,9 +356,9 @@ fn pick_date_dialog_moves_card() {
     let mut h = harness();
     h.state_mut().apply_actions(vec![crate::widgets::Action::PickDate(1)]);
     steps(&mut h, 2);
-    assert_eq!(h.state().move_dialog, Some((1, date("2026-12-02"))));
+    assert_eq!(h.state().move_dialog, Some((vec![1], date("2026-12-02"))));
     // (The calendar popup itself is egui_extras'; set the chosen date directly.)
-    h.state_mut().move_dialog = Some((1, date("2027-01-05")));
+    h.state_mut().move_dialog = Some((vec![1], date("2027-01-05")));
     steps(&mut h, 2);
     h.get_by_role_and_label(Role::Button, "移动").click();
     steps(&mut h, 2);
@@ -530,8 +606,7 @@ fn new_cards_follow_the_color_rules() {
 #[test]
 fn editor_color_change_is_one_undo_step() {
     let mut h = harness();
-    h.get_by_label("体检").click();
-    steps(&mut h, 3);
+    open_card(&mut h, "体检");
     h.get_by_role_and_label(Role::Button, "棕").click();
     steps(&mut h, 2);
     assert_eq!(h.state().data.card(2).unwrap().color, BROWN);
@@ -666,32 +741,46 @@ fn escape_clears_and_click_outside_closes() {
 #[test]
 fn clicking_elsewhere_closes_the_editor() {
     let mut h = harness();
-    h.get_by_label("体检").click();
-    steps(&mut h, 2);
-    assert_eq!(h.state().editing, Some(2));
+    open_card(&mut h, "体检");
     let empty = in_column(&h, "12月5日");
     click_at(&mut h, empty);
     assert_eq!(h.state().editing, None);
+    assert_eq!(h.state().selection, Vec::<u64>::new(), "and deselects");
 }
 
 #[test]
-fn clicking_another_card_switches_the_editor() {
+fn clicking_elsewhere_deselects() {
     let mut h = harness();
     h.get_by_label("体检").click();
     steps(&mut h, 2);
+    assert_eq!(h.state().selection, vec![2]);
+    let empty = in_column(&h, "12月5日");
+    click_at(&mut h, empty);
+    assert_eq!(h.state().selection, Vec::<u64>::new());
+}
+
+#[test]
+fn single_click_on_another_card_selects_it_and_closes_the_editor() {
+    let mut h = harness();
+    open_card(&mut h, "体检");
+    // A single click on the card being edited keeps the editor open.
+    let same = center_of(&h, "体检");
+    click_at(&mut h, same);
+    assert_eq!(h.state().editing, Some(2));
+    // A single click on another card only selects it.
     let other = center_of(&h, "咖啡");
     click_at(&mut h, other);
-    assert_eq!(h.state().editing, Some(1));
-    // Clicking the card being edited keeps the editor open.
-    click_at(&mut h, other);
+    assert_eq!(h.state().selection, vec![1]);
+    assert_eq!(h.state().editing, None);
+    // Editing that one takes a double click.
+    double_click(&mut h, "咖啡");
     assert_eq!(h.state().editing, Some(1));
 }
 
 #[test]
 fn clicks_inside_the_editor_keep_it_open() {
     let mut h = harness();
-    h.get_by_label("体检").click();
-    steps(&mut h, 3);
+    open_card(&mut h, "体检");
     let inside = center_of(&h, "详情");
     click_at(&mut h, inside);
     assert_eq!(h.state().editing, Some(2));
@@ -777,8 +866,7 @@ fn badge(h: &Harness<'_, App>, label: &str) -> Option<Rect> {
 fn priority_is_set_in_the_editor_and_shown_on_the_card() {
     let mut h = harness();
     assert!(badge(&h, "P2").is_none());
-    h.get_by_label("体检").click();
-    steps(&mut h, 3);
+    open_card(&mut h, "体检");
     h.get_by_role_and_label(Role::Button, "P2").click();
     steps(&mut h, 2);
     assert_eq!(h.state().data.card(2).unwrap().priority, Some(2));
@@ -975,7 +1063,7 @@ fn card_outlines(h: &Harness<'_, App>) -> Vec<(Rect, Rect)> {
 fn assert_outline_fully_visible(h: &mut Harness<'_, App>, card_title: &str) {
     h.get_by_label(card_title).click();
     steps(h, 2);
-    assert!(h.state().editing.is_some());
+    assert!(!h.state().selection.is_empty());
     let title = h.get_by_label(card_title).rect();
     let (card, clip) = card_outlines(h)
         .into_iter()
@@ -1008,7 +1096,7 @@ fn outline_of_a_card_scrolled_half_out_stays_out_of_the_header() {
         .map(|i| (i, h.get_by_label(&format!("长列表{i}")).rect()))
         .find(|(_, r)| r.bottom() > zone.top())
         .unwrap();
-    h.state_mut().editing = Some(5 + i); // 长列表i has id 5 + i
+    h.state_mut().selection = vec![5 + i]; // 长列表i has id 5 + i
     steps(&mut h, 2);
     let (card, clip) = card_outlines(&h)
         .into_iter()
@@ -1022,8 +1110,7 @@ fn outline_of_a_card_scrolled_half_out_stays_out_of_the_header() {
 #[test]
 fn delete_button_deletes_in_one_click() {
     let mut h = harness();
-    h.get_by_label("体检").click();
-    steps(&mut h, 3);
+    open_card(&mut h, "体检");
     h.get_by_role_and_label(Role::Button, "删除").click();
     steps(&mut h, 2);
     assert!(h.state().data.card(2).is_none(), "deleted right away, no confirmation");
@@ -1034,14 +1121,14 @@ fn delete_button_deletes_in_one_click() {
 #[test]
 fn del_key_deletes_the_clicked_card() {
     let mut h = harness();
-    h.get_by_label("周会").click();
+    h.get_by_label("周会").click(); // single click: selected, editor not open
     steps(&mut h, 2);
-    assert_eq!(h.state().editing, Some(3));
+    assert_eq!((h.state().selection.clone(), h.state().editing), (vec![3], None));
     h.key_press(Key::Delete);
     steps(&mut h, 2);
     assert!(h.state().data.card(3).is_none());
     assert_eq!(ids_on(&h, "2026-12-02"), vec![4]);
-    assert_eq!(h.state().editing, None);
+    assert_eq!(h.state().selection, Vec::<u64>::new());
 
     ctrl(&mut h, Key::Z);
     assert_eq!(ids_on(&h, "2026-12-02"), vec![3, 4], "undo brings it back");
@@ -1050,8 +1137,7 @@ fn del_key_deletes_the_clicked_card() {
 #[test]
 fn del_while_typing_only_deletes_text() {
     let mut h = harness();
-    h.get_by_label("体检").click();
-    steps(&mut h, 3);
+    open_card(&mut h, "体检");
     // Click into the title field, go to the start, press Del: deletes the first character.
     let title_field = h
         .get_all_by_value("体检")
@@ -1099,7 +1185,8 @@ fn ctrl_c_copies_the_clicked_card_right_after_it() {
     assert_eq!(ids_on(&h, "2026-12-02"), vec![3, 5, 4], "copy right after the original, same day");
     let (orig, copy) = (h.state().data.card(3).unwrap().clone(), h.state().data.card(5).unwrap());
     assert_eq!((&copy.title, &copy.detail, copy.color, copy.priority), (&orig.title, &orig.detail, orig.color, orig.priority));
-    assert_eq!(h.state().editing, Some(5), "the copy is now selected");
+    assert_eq!(h.state().selection, vec![5], "the copy is now selected");
+    assert_eq!(h.state().editing, None, "editor stays closed");
     assert!(h.state().status.contains("已复制一张「周会」"), "{}", h.state().status);
 
     ctrl(&mut h, Key::Z);
@@ -1122,8 +1209,7 @@ fn ctrl_c_in_the_card_pool_and_twice_in_a_row() {
 #[test]
 fn ctrl_c_while_typing_copies_text_not_the_card() {
     let mut h = harness();
-    h.get_by_label("体检").click();
-    steps(&mut h, 3);
+    open_card(&mut h, "体检");
     let title_field = h
         .get_all_by_value("体检")
         .map(|n| n.rect())
@@ -1140,4 +1226,218 @@ fn ctrl_c_with_no_card_selected_does_nothing() {
     press_ctrl_c(&mut h);
     assert_eq!(pool_ids(&h), vec![1, 2]);
     assert_eq!(ids_on(&h, "2026-12-02"), vec![3, 4]);
+}
+
+#[test]
+fn real_double_click_two_frames_apart() {
+    // 30 fps: the second click arrives a few frames after the first, as with a real
+    // mouse. The first click selects; the second (a double click) opens the editor.
+    let mut h = build_with_frame_time(|_| {}, |_| {}, Some(1.0 / 30.0));
+    let pos = center_of(&h, "体检");
+    h.hover_at(pos);
+    h.step();
+    let mut after_first = (Vec::new(), None);
+    for k in 0..2 {
+        for pressed in [true, false] {
+            h.event(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            h.step();
+        }
+        if k == 0 {
+            after_first = (h.state().selection.clone(), h.state().editing);
+        }
+    }
+    steps(&mut h, 3);
+    assert_eq!(after_first, (vec![2], None), "first click only selects");
+    assert_eq!(h.state().editing, Some(2), "second click opens the editor");
+}
+
+#[test]
+fn dialog_close_button_and_title() {
+    let mut h = harness();
+    open_card(&mut h, "体检");
+    assert!(h.query_by_role_and_label(Role::Label, "编辑卡片").is_some(), "title shown in our own header");
+    h.get_by_role_and_label(Role::Button, "关闭").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().editing, None, "× closes the editor");
+    assert_eq!(h.state().selection, vec![2], "the card stays selected");
+}
+
+// ----- holding a dragged card at the top of a day (flicker bug) -----------------------
+
+#[test]
+fn holding_a_drag_at_the_top_of_a_day_does_not_nudge_any_list() {
+    use crate::widgets::AUTOSCROLL_CALLS;
+    let mut h = harness_with(|d| {
+        d.add_card(Loc::Day(date("2026-12-03")), "三号A".into());
+    });
+    let from = center_of(&h, "咖啡");
+    // The top edge of the first card: inside the cards area, within its edge zone.
+    let to = h.get_by_label("三号A").rect().center_top() + Vec2::new(0.0, 2.0);
+    drag_to(&mut h, from, to);
+    AUTOSCROLL_CALLS.with(|c| c.set(0));
+    steps(&mut h, 5);
+    // No day overflows, so no list may scroll. (Before the fix, all 14 lists treated
+    // the pointer as being at their edge and nudged themselves every frame.)
+    assert_eq!(AUTOSCROLL_CALLS.with(|c| c.get()), 0);
+    release(&mut h, to, Modifiers::NONE);
+    assert_eq!(ids_on(&h, "2026-12-03").first(), Some(&1), "dropped at the top");
+}
+
+// ----- selecting several cards ---------------------------------------------------------------
+
+fn ctrl_click(h: &mut Harness<'_, App>, title: &str) {
+    let pos = center_of(h, title);
+    h.event(Event::ModifiersChanged(Modifiers::COMMAND));
+    h.hover_at(pos);
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::COMMAND,
+        });
+        h.step();
+    }
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    steps(h, 2);
+}
+
+fn sel(h: &Harness<'_, App>) -> Vec<u64> {
+    let mut s = h.state().selection.clone();
+    s.sort();
+    s
+}
+
+/// Select 咖啡 (1) and 体检 (2) in the card pool.
+fn select_both_pool_cards(h: &mut Harness<'_, App>) {
+    h.get_by_label("咖啡").click();
+    steps(h, 2);
+    ctrl_click(h, "体检");
+    assert_eq!(sel(h), vec![1, 2]);
+}
+
+#[test]
+fn ctrl_click_adds_and_removes() {
+    let mut h = harness();
+    select_both_pool_cards(&mut h);
+    ctrl_click(&mut h, "周会");
+    assert_eq!(sel(&h), vec![1, 2, 3]);
+    ctrl_click(&mut h, "体检");
+    assert_eq!(sel(&h), vec![1, 3], "Ctrl+click again takes it out");
+    h.get_by_label("健身").click();
+    steps(&mut h, 2);
+    assert_eq!(sel(&h), vec![4], "a plain click selects only that card");
+}
+
+#[test]
+fn box_select_in_the_card_pool() {
+    let mut h = harness();
+    // From empty space right of the pool cards, up-left across both of them.
+    let a = h.get_by_label("咖啡").rect();
+    let b = h.get_by_label("体检").rect();
+    let from = Pos2::new(b.right() + 300.0, b.bottom() + 60.0);
+    let to = Pos2::new(a.left() + 5.0, a.center().y);
+    drag_and_drop(&mut h, from, to);
+    assert_eq!(sel(&h), vec![1, 2]);
+    assert!(h.state().status.contains("已选中 2 张"), "{}", h.state().status);
+}
+
+#[test]
+fn box_select_across_days_and_ctrl_box_adds() {
+    let mut h = harness();
+    // From the empty lower part of 12-01 up-right across 12-02's two cards.
+    let from = in_column(&h, "12月1日") + Vec2::new(0.0, 150.0);
+    let to = h.get_by_label("周会").rect().center_top() + Vec2::new(0.0, -3.0);
+    drag_and_drop(&mut h, from, to);
+    assert_eq!(sel(&h), vec![3, 4]);
+
+    // Ctrl + box adds the card pool cards.
+    let b = h.get_by_label("体检").rect();
+    let from = Pos2::new(b.right() + 300.0, b.bottom() + 60.0);
+    let to = h.get_by_label("咖啡").rect().center();
+    h.event(Event::ModifiersChanged(Modifiers::COMMAND));
+    drag_to(&mut h, from, to);
+    release(&mut h, to, Modifiers::COMMAND);
+    assert_eq!(sel(&h), vec![1, 2, 3, 4]);
+
+    h.key_press(Key::Escape);
+    steps(&mut h, 2);
+    assert!(sel(&h).is_empty(), "Esc clears the selection");
+}
+
+#[test]
+fn del_and_ctrl_c_act_on_the_whole_selection() {
+    let mut h = harness();
+    select_both_pool_cards(&mut h);
+    press_ctrl_c(&mut h);
+    assert_eq!(pool_ids(&h), vec![1, 5, 2, 6], "each copied right after its original");
+    assert_eq!(sel(&h), vec![5, 6], "the copies are selected now");
+    assert!(h.state().status.contains("已复制 2 张"));
+
+    h.key_press(Key::Delete);
+    steps(&mut h, 2);
+    assert_eq!(pool_ids(&h), vec![1, 2]);
+    assert!(h.state().status.contains("已删除 2 张"));
+    ctrl(&mut h, Key::Z);
+    assert_eq!(pool_ids(&h), vec![1, 5, 2, 6], "one undo brings both back");
+}
+
+#[test]
+fn dragging_one_selected_card_moves_the_group() {
+    let mut h = harness();
+    select_both_pool_cards(&mut h);
+    let (from, to) = (center_of(&h, "体检"), in_column(&h, "12月3日"));
+    drag_and_drop(&mut h, from, to);
+    assert_eq!(ids_on(&h, "2026-12-03"), vec![1, 2], "both, in their order");
+    assert!(pool_ids(&h).is_empty());
+    ctrl(&mut h, Key::Z);
+    assert_eq!(pool_ids(&h), vec![1, 2], "one undo step");
+}
+
+#[test]
+fn ctrl_dragging_a_group_copies_it() {
+    let mut h = harness();
+    select_both_pool_cards(&mut h);
+    let (from, to) = (center_of(&h, "咖啡"), in_column(&h, "12月3日"));
+    drag_to(&mut h, from, to);
+    release(&mut h, to, Modifiers::COMMAND);
+    assert_eq!(pool_ids(&h), vec![1, 2], "originals stay");
+    assert_eq!(ids_on(&h, "2026-12-03"), vec![5, 6]);
+}
+
+#[test]
+fn dragging_an_unselected_card_moves_only_it() {
+    let mut h = harness();
+    select_both_pool_cards(&mut h);
+    let (from, to) = (center_of(&h, "周会"), in_column(&h, "12月3日"));
+    drag_and_drop(&mut h, from, to);
+    assert_eq!(ids_on(&h, "2026-12-03"), vec![3]);
+    assert_eq!(pool_ids(&h), vec![1, 2]);
+}
+
+#[test]
+fn right_click_menu_acts_on_the_whole_selection() {
+    let mut h = harness();
+    select_both_pool_cards(&mut h);
+    h.get_by_label("体检").click_secondary();
+    steps(&mut h, 2);
+    assert!(h.query_by_label("已选中 2 张卡片").is_some(), "menu says it is for 2 cards");
+    assert!(h.query_by_label("编辑").is_none(), "no 编辑 for a group");
+    h.get_by_label("标记为完成").click();
+    steps(&mut h, 2);
+    assert!(h.state().data.card(1).unwrap().done && h.state().data.card(2).unwrap().done);
+
+    h.get_by_label_contains("咖啡").click_secondary(); // (done cards show "✓ 咖啡")
+    steps(&mut h, 2);
+    h.get_by_label("移动到").hover();
+    steps(&mut h, 3);
+    h.get_by_label_contains("明天").click();
+    steps(&mut h, 2);
+    assert_eq!(ids_on(&h, "2026-12-03"), vec![1, 2]);
 }

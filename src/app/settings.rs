@@ -2,27 +2,21 @@
 
 use std::path::Path;
 
-use eframe::egui::{self, Grid, Id, RichText, Ui};
+use eframe::egui::{self, Grid, RichText, Ui};
 
 use super::{App, weak};
 use crate::autostart::{self, Status};
 use crate::model::ColorRules;
 use crate::theme::DANGER;
-use crate::widgets::color_choice;
+use crate::widgets::{color_choice, dialog};
 
 impl App {
     pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
         }
-        let mut open = true;
         let mut colors_changed = false;
-        egui::Window::new("设置")
-            .id(Id::unique("settings_window"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
+        let (_, close_clicked) = dialog(ctx, "settings_window", "设置", 420.0, |ui| {
                 ui.strong("开机自启");
                 self.autostart_section(ui);
 
@@ -58,7 +52,7 @@ impl App {
         if colors_changed {
             self.mark_dirty(); // a setting: saved, but not undoable
         }
-        if !open {
+        if close_clicked {
             self.settings_open = false;
         }
     }

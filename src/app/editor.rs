@@ -1,14 +1,22 @@
-//! Card editor window and the "move to date" dialog.
+//! Card editor window, the "move to date" dialog and the day color dialog.
 
-use eframe::egui::{self, Align, Id, Key, Layout, RichText, TextEdit};
+use eframe::egui::{self, Align, Grid, Key, Layout, RichText, TextEdit, Ui};
 use egui_extras::DatePickerButton;
 
 use super::{App, weak};
 use crate::dates;
 use crate::history::EditKind;
 use crate::model::Loc;
-use crate::theme::DANGER;
-use crate::widgets::{Action, color_choice, color_choice_opt, priority_choice};
+use crate::theme::{DANGER, ghost_button, primary_button};
+use crate::widgets::{Action, color_choice, color_choice_opt, dialog, priority_choice};
+
+/// Width of the text fields in the card editor.
+const FIELD_W: f32 = 300.0;
+
+/// A field name in the left column of a form.
+fn field_label(ui: &mut Ui, text: &str) {
+    ui.label(weak(text));
+}
 
 impl App {
     pub(super) fn card_editor(&mut self, ctx: &egui::Context) {
@@ -18,7 +26,6 @@ impl App {
             return;
         };
 
-        let mut open = true;
         let mut close = false;
         let mut text_changed = false;
         let mut color_changed = false;
@@ -27,88 +34,92 @@ impl App {
         let focus = std::mem::take(&mut self.focus_editor);
         let data = &mut self.data;
 
-        egui::Window::new("编辑卡片")
-            .id(Id::unique("card_editor"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(360.0)
-            .show(ctx, |ui| {
-                let Some(card) = data.card_mut(id) else { return };
+        let (_, close_clicked) = dialog(ctx, "card_editor", "编辑卡片", 400.0, |ui| {
+            let Some(card) = data.card_mut(id) else { return };
 
-                ui.label("标题");
-                let resp = ui.add(
-                    TextEdit::singleline(&mut card.title)
-                        .hint_text("卡片标题")
-                        .desired_width(f32::INFINITY),
-                );
-                if focus {
-                    resp.request_focus();
-                }
-                text_changed |= resp.changed();
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    close = true;
-                }
+            Grid::new("card_editor_form")
+                .num_columns(2)
+                .spacing([14.0, 10.0])
+                .show(ui, |ui| {
+                    field_label(ui, "标题");
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut card.title)
+                            .hint_text("卡片标题")
+                            .desired_width(FIELD_W),
+                    );
+                    if focus {
+                        resp.request_focus();
+                    }
+                    text_changed |= resp.changed();
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        close = true;
+                    }
+                    ui.end_row();
 
-                ui.add_space(4.0);
-                ui.label("详情");
-                text_changed |= ui
-                    .add(
-                        TextEdit::multiline(&mut card.detail)
-                            .hint_text("具体内容、链接、待办…")
-                            .desired_rows(6)
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed();
+                    field_label(ui, "详情");
+                    text_changed |= ui
+                        .add(
+                            TextEdit::multiline(&mut card.detail)
+                                .hint_text("具体内容、链接、待办…")
+                                .desired_rows(5)
+                                .desired_width(FIELD_W),
+                        )
+                        .changed();
+                    ui.end_row();
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("颜色");
+                    field_label(ui, "颜色");
                     color_changed |= color_choice(ui, &mut card.color);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("优先级");
+                    ui.end_row();
+
+                    field_label(ui, "优先级");
                     other_changed |= priority_choice(ui, &mut card.priority);
-                });
-                other_changed |= ui.checkbox(&mut card.done, "已完成").changed();
+                    ui.end_row();
 
-                ui.horizontal(|ui| {
-                    let where_ = match loc {
-                        Loc::Pool => "卡片栏（未分配）".to_owned(),
-                        Loc::Day(d) => dates::full(d),
-                    };
-                    ui.label(weak(format!("位置：{where_}")));
-                    if ui.small_button("改日期…").clicked() {
-                        action = Some(Action::PickDate(id));
-                    }
-                });
+                    field_label(ui, "状态");
+                    other_changed |= ui.checkbox(&mut card.done, "已完成").changed();
+                    ui.end_row();
 
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("复制")
-                        .on_hover_text("复制一张放在旁边（快捷键 Ctrl+C）")
-                        .clicked()
-                    {
-                        action = Some(Action::Duplicate(id));
-                    }
-                    if matches!(loc, Loc::Day(_)) && ui.button("移回卡片栏").clicked() {
-                        action = Some(Action::ToPool(id));
-                    }
-                    if ui
-                        .button(RichText::new("删除").color(DANGER))
-                        .on_hover_text("删除这张卡片（快捷键 Del），可用 Ctrl+Z 撤销")
-                        .clicked()
-                    {
-                        action = Some(Action::Delete(id));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("完成").clicked() {
-                            close = true;
+                    field_label(ui, "位置");
+                    ui.horizontal(|ui| {
+                        let where_ = match loc {
+                            Loc::Pool => "卡片栏（未分配）".to_owned(),
+                            Loc::Day(d) => dates::full(d),
+                        };
+                        ui.label(where_);
+                        if ui.small_button("改日期…").clicked() {
+                            action = Some(Action::PickDate(id));
                         }
                     });
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button("复制")
+                    .on_hover_text("复制一张放在旁边（快捷键 Ctrl+C）")
+                    .clicked()
+                {
+                    action = Some(Action::Duplicate(id));
+                }
+                if matches!(loc, Loc::Day(_)) && ui.button("移回卡片栏").clicked() {
+                    action = Some(Action::ToPool(id));
+                }
+                if ghost_button(ui, RichText::new("删除").color(DANGER))
+                    .on_hover_text("删除这张卡片（快捷键 Del），可用 Ctrl+Z 撤销")
+                    .clicked()
+                {
+                    action = Some(Action::Delete(id));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, "完成").clicked() {
+                        close = true;
+                    }
                 });
             });
+        });
 
         if text_changed {
             self.changed(EditKind::CardText(id));
@@ -126,7 +137,7 @@ impl App {
         {
             close = true;
         }
-        if !open || close {
+        if close_clicked || close {
             self.editing = None;
         }
         if let Some(a) = action {
@@ -135,49 +146,48 @@ impl App {
     }
 
     pub(super) fn move_dialog(&mut self, ctx: &egui::Context) {
-        let Some((id, mut date)) = self.move_dialog else { return };
-        let Some(card) = self.data.card(id) else {
-            self.move_dialog = None;
-            return;
+        let Some((ids, mut date)) = self.move_dialog.clone() else { return };
+        let ids: Vec<u64> = ids.into_iter().filter(|&id| self.data.card(id).is_some()).collect();
+        let what = match ids.as_slice() {
+            [] => {
+                self.move_dialog = None;
+                return;
+            }
+            [one] => format!("「{}」", self.data.card(*one).map_or("", |c| c.display_title())),
+            many => format!("选中的 {} 张卡片", many.len()),
         };
-        let title = card.display_title().to_owned();
 
-        let mut open = true;
         let mut decided: Option<bool> = None;
-        egui::Window::new("移动到日期")
-            .id(Id::unique("move_dialog"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(format!("把「{title}」移动到："));
-                ui.horizontal(|ui| {
-                    ui.add(
-                        DatePickerButton::new(&mut date)
-                            .id_salt("move_to_date")
-                            .calendar_week(false),
-                    );
-                    ui.label(format!("周{}", dates::weekday_cn(date)));
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui.button("移动").clicked() {
-                        decided = Some(true);
-                    }
-                    if ui.button("取消").clicked() {
-                        decided = Some(false);
-                    }
-                });
+        let (_, close_clicked) = dialog(ctx, "move_dialog", "移动到日期", 280.0, |ui| {
+            ui.label(format!("把{what}移动到："));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    DatePickerButton::new(&mut date)
+                        .id_salt("move_to_date")
+                        .calendar_week(false),
+                );
+                ui.label(weak(format!("周{}", dates::weekday_cn(date))));
             });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, "移动").clicked() {
+                    decided = Some(true);
+                }
+                if ghost_button(ui, "取消").clicked() {
+                    decided = Some(false);
+                }
+            });
+        });
 
         if decided == Some(true) {
-            self.apply_actions(vec![Action::MoveTo(id, date)]);
+            self.move_cards_to_day(&ids, date);
         }
         let escape = ctx.input(|i| i.key_pressed(Key::Escape));
-        self.move_dialog = if !open || decided.is_some() || escape {
+        self.move_dialog = if close_clicked || decided.is_some() || escape {
             None
         } else {
-            Some((id, date))
+            Some((ids, date))
         };
     }
 
@@ -185,36 +195,30 @@ impl App {
     pub(super) fn day_color_dialog(&mut self, ctx: &egui::Context) {
         let Some(date) = self.day_color_dialog else { return };
         let current = self.data.days.get(&date).and_then(|d| d.color);
-        let mut open = true;
         let mut done = false;
         let mut set: Option<Option<crate::model::Rgb>> = None;
-        egui::Window::new("日期颜色")
-            .id(Id::unique("day_color_dialog"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(format!("{} 这一列的颜色", dates::full(date)));
-                ui.add_space(4.0);
-                if let Some(c) = color_choice_opt(ui, current) {
-                    set = Some(Some(c));
+        let (_, close_clicked) = dialog(ctx, "day_color_dialog", "日期颜色", 320.0, |ui| {
+            ui.label(format!("{} 这一列的颜色", dates::full(date)));
+            ui.add_space(4.0);
+            if let Some(c) = color_choice_opt(ui, current) {
+                set = Some(Some(c));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, "完成").clicked() {
+                    done = true;
                 }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if current.is_some() && ui.button("清除颜色").clicked() {
-                        set = Some(None);
-                    }
-                    if ui.button("完成").clicked() {
-                        done = true;
-                    }
-                });
+                if current.is_some() && ghost_button(ui, "清除颜色").clicked() {
+                    set = Some(None);
+                }
             });
+        });
         if let Some(color) = set {
             // Dragging around in the color picker merges into one undo step.
             self.set_day_color(date, color, EditKind::DayColor(date));
         }
         let escape = ctx.input(|i| i.key_pressed(Key::Escape));
-        if !open || done || escape {
+        if close_clicked || done || escape {
             self.day_color_dialog = None;
         }
     }

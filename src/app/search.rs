@@ -198,7 +198,7 @@ fn hit_row(ui: &mut Ui, row: &Row) -> Response {
     } else {
         visuals.text_color()
     };
-    let title = if row.done { format!("✔ {}", row.title) } else { row.title.clone() };
+    let title = if row.done { format!("✓ {}", row.title) } else { row.title.clone() };
     painter.text(
         pos2(rect.left() + 24.0, rect.top() + 3.0),
         Align2::LEFT_TOP,

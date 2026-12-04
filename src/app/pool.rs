@@ -1,12 +1,15 @@
 //! The card pool (bottom half): unassigned cards and quick add.
 //! Can be collapsed to a thin bar, which still accepts dropped cards.
 
-use eframe::egui::{self, Align, Key, Layout, Rect, ScrollArea, Stroke, StrokeKind, TextEdit, Ui};
+use eframe::egui::{
+    self, Align, Key, Layout, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    containers::scroll_area::{DragScroll, ScrollSource},
+};
 
 use super::{App, weak};
 use crate::history::EditKind;
 use crate::model::Loc;
-use crate::theme::ACCENT;
+use crate::theme::{ACCENT, primary_button};
 use crate::widgets::{Action, DropTarget, POOL_CARD_W, ViewState, card_ui, edge_autoscroll};
 
 impl App {
@@ -78,6 +81,11 @@ impl App {
                 ui.add_space(6.0);
                 self.pool_header(ui, vs);
                 ui.separator();
+                // Dragging on empty space below the header draws a selection box.
+                let below = Rect::from_min_max(egui::pos2(zone.left(), ui.cursor().top()), zone.max);
+                let background = ui.interact(below, ui.scope_id().with("pool_marquee"), Sense::drag());
+                self.marquee_input(&background);
+                let pool_overflows = self.pool_overflows;
 
                 let searching = !vs.search.is_empty();
                 let pool = &self.data.pool;
@@ -89,9 +97,10 @@ impl App {
                     .collect();
                 let mut rects: Vec<(usize, Rect)> = Vec::with_capacity(visible.len());
 
-                ScrollArea::vertical()
+                let out = ScrollArea::vertical()
                     .id_salt("pool_scroll")
                     .auto_shrink([false, false])
+                    .scroll_source(ScrollSource { drag: DragScroll::Never, ..Default::default() })
                     .show(ui, |ui| {
                         const GAP: f32 = 10.0;
                         let per_row = (((ui.available_width() + GAP) / (POOL_CARD_W + GAP))
@@ -118,10 +127,11 @@ impl App {
                             };
                             ui.label(weak(hint));
                         }
-                        if vs.dragging.is_some() {
-                            edge_autoscroll(ui, vs.pointer, false, true);
+                        if vs.dragging.is_some() && pool_overflows {
+                            edge_autoscroll(ui, ui.clip_rect(), vs.pointer, false, true);
                         }
                     });
+                self.pool_overflows = out.content_size.y > out.inner_rect.height() + 0.5;
 
                 // Drop target detection + insertion indicator.
                 let Some(p) = vs.pointer else { return };
@@ -158,8 +168,8 @@ impl App {
 
     fn pool_header(&mut self, ui: &mut Ui, vs: ViewState<'_>) {
         ui.horizontal(|ui| {
-            ui.heading("卡片栏");
-            ui.label(weak(format!("{} 张", self.data.pool.len())));
+            ui.label(RichText::new("卡片栏").size(16.0).strong());
+            ui.label(weak(format!("{} 张", self.data.pool.len())).small());
             ui.separator();
 
             let resp = ui.add(
@@ -168,7 +178,7 @@ impl App {
                     .desired_width(200.0),
             );
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let clicked = ui.button("+ 新建卡片").clicked();
+            let clicked = primary_button(ui, "+ 新建卡片").clicked();
             if enter || clicked {
                 let title = self.quick_title.trim().to_owned();
                 if !title.is_empty() {
@@ -190,7 +200,7 @@ impl App {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .button("▼ 收起")
+                    .add(egui::Button::new("▼ 收起").frame_when_inactive(false))
                     .on_hover_text("收起卡片栏（收起后仍可把卡片拖回来）")
                     .clicked()
                 {

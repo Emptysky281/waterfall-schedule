@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use eframe::egui::{self, Align, Button, Label, Layout, RichText, Stroke, StrokeKind, Ui};
+use eframe::egui::{self, Align, Button, Frame, Label, Layout, Margin, RichText, Stroke, StrokeKind, Ui};
 use egui_extras::DatePickerButton;
 use jiff::civil::Date;
 
@@ -12,27 +12,31 @@ use super::{App, weak};
 use crate::dates::{self, days, monday_of};
 use crate::export;
 use crate::storage;
-use crate::theme::{ACCENT, DANGER};
+use crate::theme::{ACCENT, DANGER, logo};
 use crate::widgets::ViewState;
 
 impl App {
     pub(super) fn toolbar(&mut self, ui: &mut Ui, vs: ViewState<'_>) {
         let today = vs.today;
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.add_space(4.0);
+        let panel = Frame::new()
+            .fill(ui.visuals().panel_fill)
+            .inner_margin(Margin::symmetric(12, 8));
+        egui::Panel::top("toolbar").frame(panel).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("瀑布日程");
+                logo(ui);
+                ui.label(RichText::new("瀑布日程").size(17.0).strong());
+                ui.add_space(6.0);
                 ui.separator();
 
                 if ui
-                    .add_enabled(self.history.can_undo(), Button::new("撤销"))
+                    .add_enabled(self.history.can_undo(), Button::new("撤销").frame_when_inactive(false))
                     .on_hover_text("Ctrl+Z")
                     .clicked()
                 {
                     self.undo();
                 }
                 if ui
-                    .add_enabled(self.history.can_redo(), Button::new("重做"))
+                    .add_enabled(self.history.can_redo(), Button::new("重做").frame_when_inactive(false))
                     .on_hover_text("Ctrl+Y")
                     .clicked()
                 {
@@ -91,8 +95,14 @@ impl App {
                 let overdue = self.data.overdue_count(today);
                 if overdue > 0 {
                     ui.separator();
+                    let text = RichText::new(format!("逾期 {overdue} 张 → 移到今天")).color(DANGER);
                     if ui
-                        .button(RichText::new(format!("逾期 {overdue} 张 → 移到今天")).color(DANGER))
+                        .add(
+                            Button::new(text)
+                                .fill(DANGER.gamma_multiply(0.14))
+                                .stroke(Stroke::new(1.0, DANGER.gamma_multiply(0.5)))
+                                .corner_radius(11),
+                        )
                         .on_hover_text("把今天之前所有未完成的卡片移到今天（可撤销）")
                         .clicked()
                     {
@@ -112,16 +122,18 @@ impl App {
                 }
                 self.search_box(ui);
             });
-            ui.add_space(4.0);
         });
     }
 
     /// Save status on the left, shortcuts on the right.
     pub(super) fn status_bar(&mut self, ui: &mut Ui) {
-        egui::Panel::bottom("status_bar").exact_size(24.0).show(ui, |ui| {
+        let bar = Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .inner_margin(Margin::symmetric(12, 0));
+        egui::Panel::bottom("status_bar").exact_size(24.0).frame(bar).show(ui, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    weak("Ctrl+拖动=复制 · 拖到「上/下一周」停留可翻页 · 右键卡片或日期列更多操作 · 选中卡片后 Ctrl+C 复制、Del 删除 · Ctrl+F 搜索 · Ctrl+Z 撤销")
+                    weak("双击卡片编辑 · Ctrl+拖动=复制 · 拖到「上/下一周」停留可翻页 · 右键卡片或日期列更多操作 · 拖空白处框选 · 选中后 Ctrl+C 复制、Del 删除 · Ctrl+F 搜索 · Ctrl+Z 撤销")
                         .small(),
                 );
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

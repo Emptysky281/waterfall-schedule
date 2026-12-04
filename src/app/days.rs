@@ -1,15 +1,16 @@
 //! The date columns (top half).
 
 use eframe::egui::{
-    self, Align, CornerRadius, Frame, Id, Layout, Rect, RichText, ScrollArea, Sense, Stroke,
+    self, Align, Color32, CornerRadius, Frame, Id, Layout, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
+    containers::scroll_area::{DragScroll, ScrollSource},
 };
 use jiff::civil::Date;
 
 use super::{App, weak};
 use crate::dates::{self, days};
 use crate::model::{Day, Loc, Rgb};
-use crate::theme::{ACCENT, DANGER, WEEKEND, color32, mix};
+use crate::theme::{ACCENT, DANGER, WEEKEND, color32, mix, pill};
 use crate::widgets::{
     Action, COL_W, DropTarget, NOTE_H, ViewState, card_ui, edge_autoscroll, preset_swatches,
     wheel_scrolls_sideways,
@@ -24,6 +25,9 @@ impl App {
         drop: &mut Option<DropTarget>,
     ) {
         egui::CentralPanel::default_margins().show(ui, |ui| {
+            // Dragging on empty space (not on a card) draws a selection box.
+            let background = ui.interact(ui.max_rect(), ui.scope_id().with("days_marquee"), Sense::drag());
+            self.marquee_input(&background);
             // Uses last frame's overflowing card areas (this frame's are not laid out yet).
             wheel_scrolls_sideways(ui, &self.overflow_zones);
             let mut overflow_zones = Vec::new();
@@ -32,6 +36,8 @@ impl App {
             ScrollArea::horizontal()
                 .id_salt("days_scroll")
                 .auto_shrink([false, false])
+                // Not by dragging the background: that draws a selection box.
+                .scroll_source(ScrollSource { drag: DragScroll::Never, ..Default::default() })
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
@@ -42,13 +48,16 @@ impl App {
                         }
                     });
                     if vs.dragging.is_some() {
-                        edge_autoscroll(ui, vs.pointer, true, false);
+                        edge_autoscroll(ui, ui.clip_rect(), vs.pointer, true, false);
                     }
                 });
             self.overflow_zones = overflow_zones;
         });
     }
 }
+
+/// Corner radius of the date columns.
+const COL_RADIUS: u8 = 10;
 
 #[allow(clippy::too_many_arguments)]
 fn day_column(
@@ -98,7 +107,7 @@ fn day_column(
                 Frame::new()
                     .fill(col_fill)
                     .stroke(col_stroke)
-                    .corner_radius(8)
+                    .corner_radius(COL_RADIUS)
                     .inner_margin(8)
                     .show(ui, |ui| {
                         ui.set_width(COL_W);
@@ -117,18 +126,18 @@ fn day_column(
                             ui.label(title)
                                 .on_hover_text(format!("{}
 右键这一列可设置颜色", dates::full(date)));
-                            // Today shows 今天 instead of the weekday (the hover has the weekday).
-                            let tag = if is_today {
-                                RichText::new("今天").color(ACCENT)
+                            // Today shows a 今天 pill instead of the weekday (the hover has it).
+                            if is_today {
+                                pill(ui, "今天", ACCENT, Color32::WHITE);
                             } else {
                                 let t = RichText::new(format!("周{}", dates::weekday_cn(date)));
-                                if dates::is_weekend(date) { t.color(WEEKEND) } else { t.weak() }
-                            };
-                            ui.label(tag);
+                                ui.label(if dates::is_weekend(date) { t.color(WEEKEND) } else { t.weak() });
+                            }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                // Quiet buttons: a frame only on hover.
                                 if ui
-                                    .small_button("+")
+                                    .add(egui::Button::new("+").small().frame_when_inactive(false))
                                     .on_hover_text("在这一天新建卡片")
                                     .clicked()
                                 {
@@ -136,7 +145,11 @@ fn day_column(
                                 }
                                 let tip = if note.is_empty() { "添加备注" } else { "编辑备注" };
                                 if ui
-                                    .add(egui::Button::new(RichText::new("备注").small()).small())
+                                    .add(
+                                        egui::Button::new(RichText::new("备注").small())
+                                            .small()
+                                            .frame_when_inactive(false),
+                                    )
                                     .on_hover_text(tip)
                                     .clicked()
                                 {
@@ -157,7 +170,6 @@ fn day_column(
                         });
                         ui.separator();
 
-                        // Cards (the "waterfall").
                         // Cards (the "waterfall"): between the header and the note box,
                         // scrolling on their own when there are more than fit.
                         cards_top = ui.cursor().top();
@@ -169,16 +181,27 @@ fn day_column(
                         } else {
                             0.0
                         };
+                        // This day's visible card list, if it overflowed last frame.
+                        let (left, right) = (ui.max_rect().left(), ui.max_rect().right());
+                        let my_zone = vs
+                            .scroll_zones
+                            .iter()
+                            .find(|z| (left..=right).contains(&z.center().x))
+                            .copied();
                         let out = ScrollArea::vertical()
                             .id_salt(("cards_scroll", date))
                             .max_height((bottom - cards_top - note_space).max(40.0))
                             .auto_shrink([false, true])
+                            .scroll_source(ScrollSource { drag: DragScroll::Never, ..Default::default() })
                             .show(ui, |ui| {
                                 for card in cards.iter() {
                                     card_rects.push(card_ui(ui, card, COL_W, Loc::Day(date), vs, actions));
                                 }
-                                if vs.dragging.is_some() {
-                                    edge_autoscroll(ui, vs.pointer, false, true);
+                                // Only a list that can scroll scrolls at its own edges.
+                                if vs.dragging.is_some()
+                                    && let Some(zone) = my_zone
+                                {
+                                    edge_autoscroll(ui, zone, vs.pointer, false, true);
                                 }
                             });
                         cards_view = out.inner_rect;
@@ -201,7 +224,7 @@ fn day_column(
 
     if let Some(c) = day_color {
         let band = Rect::from_min_size(col_rect.min, Vec2::new(col_rect.width(), 4.0));
-        let radius = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
+        let radius = CornerRadius { nw: COL_RADIUS, ne: COL_RADIUS, sw: 0, se: 0 };
         ui.painter().rect_filled(band, radius, color32(c));
     }
     let has_note = !note.is_empty();
@@ -225,7 +248,7 @@ fn day_column(
         index,
     });
     let painter = ui.painter();
-    painter.rect_stroke(col_rect, 8, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+    painter.rect_stroke(col_rect, COL_RADIUS, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
     let mut y = if card_rects.is_empty() {
         cards_top + 2.0
     } else if index == 0 {
