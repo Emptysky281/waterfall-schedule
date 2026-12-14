@@ -14,18 +14,26 @@ mod tests;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, CursorIcon, Id, Key, KeyboardShortcut, Modifiers, Order, Rect, RichText, Ui, Vec2};
+use eframe::egui::{self, Align, CursorIcon, Frame, Id, Key, KeyboardShortcut, Margin, Modifiers, Order, Rect, RichText, Stroke, Ui, Vec2};
 use jiff::civil::Date;
 
 use crate::dates::{self, days, monday_of};
 use crate::history::{EditKind, History};
-use crate::model::{Data, Loc, Rgb};
+use crate::model::{Data, Loc, MAX_SPAN, Rgb};
 use crate::storage::{self, Loaded};
 use crate::theme::ACCENT;
-use crate::widgets::{Action, COL_W, DropTarget, ViewState, paint_card};
+use crate::widgets::{Action, COL_STRIDE, COL_W, DropTarget, ViewState, paint_card};
 
 /// Hovering over 上一周/下一周 this long while dragging turns the page.
 const NAV_DWELL_SECS: f64 = 0.6;
+
+/// Right-edge drag resizing a card's multi-day span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResizeState {
+    id: u64,
+    start: Date,
+    orig_span: u16,
+}
 
 pub struct App {
     data: Data,
@@ -41,6 +49,8 @@ pub struct App {
     started: bool,
 
     dragging: Option<u64>,
+    /// Right-edge drag resizing a card's span across days.
+    resizing: Option<ResizeState>,
     /// Rects of the 上一周 / 下一周 buttons (for paging while dragging).
     nav_rects: [Rect; 2],
     /// Direction and start time (egui input time) of hovering over a week button while dragging.
@@ -72,6 +82,8 @@ pub struct App {
     /// Global search query (toolbar).
     search: String,
     search_popup: bool,
+    /// A weekend search result is temporarily visible until the query changes.
+    search_weekend: Option<Date>,
     focus_search: bool,
     /// Where the search box and its result popup were last drawn.
     search_anchor: Rect,
@@ -79,11 +91,16 @@ pub struct App {
     settings_open: bool,
     note_open: Option<Date>,
     focus_note: Option<Date>,
-    scroll_to: Option<Date>,
+    scroll_to: Option<(Date, Option<Align>)>,
     scroll_to_card: Option<u64>,
     /// Card areas of days with more cards than fit (last frame): the wheel scrolls
     /// those vertically instead of moving the dates sideways.
     overflow_zones: Vec<Rect>,
+    /// Column rects of the visible date range (last frame), for right-edge resizing.
+    day_col_rects: Vec<(Date, Rect)>,
+    /// Horizontal scroll state of the date columns (last frame).
+    days_scroll_x: f32,
+    days_max_scroll_x: f32,
 
     dirty_since: Option<Instant>,
     last_backup_day: Option<Date>,
@@ -107,16 +124,18 @@ impl App {
             Some(m) => (m, true),
             None => (String::new(), false),
         };
+        let start = data.settings.start.unwrap_or_else(|| monday_of(dates::today()));
         Self {
             history: History::new(&data),
             data,
             path,
             save_blocked: loaded.save_blocked,
             pending_change: None,
-            start: monday_of(dates::today()),
+            start,
             today_override: None,
             started: false,
             dragging: None,
+            resizing: None,
             nav_rects: [Rect::NOTHING; 2],
             nav_dwell: None,
             editing: None,
@@ -132,6 +151,7 @@ impl App {
             quick_title: String::new(),
             search: String::new(),
             search_popup: false,
+            search_weekend: None,
             focus_search: false,
             search_anchor: Rect::NOTHING,
             search_popup_rect: Rect::NOTHING,
@@ -141,6 +161,9 @@ impl App {
             scroll_to: None,
             scroll_to_card: None,
             overflow_zones: Vec::new(),
+            day_col_rects: Vec::new(),
+            days_scroll_x: 0.0,
+            days_max_scroll_x: 0.0,
             dirty_since: None,
             last_backup_day: None,
             status,
@@ -154,7 +177,7 @@ impl App {
         self.today_override.unwrap_or_else(dates::today)
     }
 
-    /// First and last visible date.
+    /// Inclusive calendar range, before filtering hidden days.
     fn visible_range(&self) -> (Date, Date) {
         let last = self.start.saturating_add(days(self.data.settings.num_days - 1));
         (self.start, last)
@@ -164,13 +187,68 @@ impl App {
     fn reveal(&mut self, date: Date) {
         let (first, last) = self.visible_range();
         if date < first || date > last {
+            if let Some(s) = self.data.settings.start {
+                let s_last = s.saturating_add(days(self.data.settings.num_days - 1));
+                if date >= s && date <= s_last {
+                    self.start = s;
+                    self.scroll_to = Some((date, Some(Align::Center)));
+                    return;
+                }
+            }
             self.start = if self.data.settings.num_days >= 7 {
                 monday_of(date)
             } else {
                 date
             };
         }
-        self.scroll_to = Some(date);
+        self.scroll_to = Some((date, Some(Align::Center)));
+    }
+
+    /// Jump to today without throwing away the configured first day when today is
+    /// already inside the visible range (or inside the saved start range).
+    fn go_today(&mut self) {
+        let today = self.today();
+        if let Some(s) = self.data.settings.start {
+            let s_last = s.saturating_add(days(self.data.settings.num_days - 1));
+            if today >= s && today <= s_last {
+                self.start = s;
+                self.scroll_to = Some((today, Some(Align::Center)));
+                return;
+            }
+        }
+        let (first, last) = self.visible_range();
+        if today < first || today > last {
+            self.start = if self.data.settings.num_days >= 7 {
+                monday_of(today)
+            } else {
+                today
+            };
+        }
+        self.scroll_to = Some((today, Some(Align::Center)));
+    }
+
+    fn leftmost_day(&self) -> Option<Date> {
+        let idx = (self.days_scroll_x / COL_STRIDE).round() as usize;
+        self.day_col_rects.get(idx).map(|&(date, _)| date)
+    }
+
+    /// Move one week back (`dir = -1`) or forward (`dir = 1`).
+    /// If there is still room to scroll inside the current date range, scrolls
+    /// horizontally while keeping `self.start` intact; only shifts `self.start`
+    /// once already at the edge of the range.
+    fn shift_week(&mut self, dir: i64) {
+        const EDGE: f32 = 2.0;
+        let can_scroll = if dir > 0 {
+            self.days_scroll_x < self.days_max_scroll_x - EDGE
+        } else {
+            self.days_scroll_x > EDGE
+        };
+        if can_scroll && let Some(date) = self.leftmost_day() {
+            // A week always moves seven calendar days, not seven visible columns.
+            self.scroll_to = Some((date.saturating_add(days(7 * dir)), Some(Align::Min)));
+            return;
+        }
+        self.start = self.start.saturating_add(days(7 * dir));
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -222,6 +300,7 @@ impl App {
 
     fn after_undo_redo(&mut self, msg: &str) {
         self.dragging = None;
+        self.resizing = None;
         self.mark_dirty();
         self.set_status(msg);
     }
@@ -345,7 +424,7 @@ impl App {
         let today = self.today();
         if !self.started {
             self.started = true;
-            self.scroll_to = Some(today);
+            self.scroll_to = Some((today, Some(Align::Center)));
         }
         self.shortcuts(&ctx);
         // Decided before the UI runs: did this frame's click land on the main window
@@ -364,6 +443,7 @@ impl App {
         let vs = ViewState {
             today,
             dragging: self.dragging,
+            resizing: self.resizing.map(|r| r.id),
             copy_drag: self.dragging.is_some() && ctrl,
             selection: &selection,
             selection_all_done: selection
@@ -399,8 +479,9 @@ impl App {
             self.apply_actions(actions);
         }
         self.handle_drag(&ctx, vs, drop);
+        self.handle_resize(&ctx, vs);
         self.marquee_update(&ctx);
-        if main_ui_click {
+        if main_ui_click && self.resizing.is_none() {
             // Clicking anywhere else deselects and closes the editor — unless the
             // click was on a card (then that card got selected / opened instead).
             if self.selection_changes == selection_changes_before {
@@ -424,7 +505,7 @@ impl App {
             ctx.request_repaint();
         }
         // A focused text field gets Ctrl+Z for its own text undo.
-        if self.dragging.is_some() || ctx.egui_wants_keyboard_input() {
+        if self.dragging.is_some() || self.resizing.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
         let undo = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
@@ -510,6 +591,20 @@ impl App {
                 Action::StartDrag(id) => {
                     self.drag_group = self.targets(id);
                     self.dragging = Some(id);
+                }
+                Action::StartResize(id) => {
+                    if let Some((Loc::Day(start), _)) = self.data.locate(id)
+                        && let Some(card) = self.data.card(id)
+                    {
+                        self.dragging = None;
+                        self.drag_group.clear();
+                        self.marquee = None;
+                        self.resizing = Some(ResizeState {
+                            id,
+                            start,
+                            orig_span: card.span_days(),
+                        });
+                    }
                 }
                 Action::ToggleDone(id) => {
                     // A group: all done, unless all already are (then all not done).
@@ -666,7 +761,7 @@ impl App {
         self.nav_dwell = match (dir, self.nav_dwell) {
             (Some(d), Some((d0, since))) if d == d0 => {
                 if time - since >= NAV_DWELL_SECS {
-                    self.start = self.start.saturating_add(days(7 * d));
+                    self.shift_week(d);
                     Some((d, time))
                 } else {
                     Some((d0, since))
@@ -715,6 +810,93 @@ impl App {
         });
         ctx.request_repaint();
     }
+
+    /// Right-edge drag resizing a card's multi-day span.
+    fn handle_resize(&mut self, ctx: &egui::Context, vs: ViewState<'_>) {
+        let Some(rs) = self.resizing else { return };
+        let (released, down, escape) = ctx.input(|i| {
+            (
+                i.pointer.any_released(),
+                i.pointer.any_down(),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        if escape {
+            if let Some(card) = self.data.card_mut(rs.id) {
+                card.span = rs.orig_span;
+            }
+            self.resizing = None;
+            return;
+        }
+
+        // Use the real date under the pointer: Friday to Monday is four calendar
+        // days even when the two columns are adjacent or the start is hidden.
+        if let Some(p) = vs.pointer
+            && let Some(&(end, _)) = self
+                .day_col_rects
+                .iter()
+                .find(|(_, rect)| p.x < rect.right())
+                .or_else(|| self.day_col_rects.last())
+            && let Some(card) = self.data.card_mut(rs.id)
+        {
+            let span = dates::days_between(rs.start, end) + 1;
+            card.span = span.clamp(1, i64::from(MAX_SPAN)) as u16;
+        }
+
+        if released || !down {
+            let final_info = self
+                .data
+                .card(rs.id)
+                .map(|c| (c.span_days(), c.display_title().to_owned(), c.end_date(rs.start)));
+            if let Some((span, title, end)) = final_info
+                && span != rs.orig_span
+            {
+                self.changed(EditKind::Discrete);
+                if span == 1 {
+                    self.set_status(format!("已将「{title}」调整为单日任务，Ctrl+Z 可撤销"));
+                } else {
+                    self.set_status(format!(
+                        "已将「{title}」调整为 {}–{}（{span}天），Ctrl+Z 可撤销",
+                        dates::month_day(rs.start),
+                        dates::month_day(end),
+                    ));
+                }
+            }
+            self.resizing = None;
+            return;
+        }
+
+        // Live floating badge showing the target date range while dragging.
+        if let (Some(card), Some(p)) = (self.data.card(rs.id), vs.pointer) {
+            let span = card.span_days();
+            let end = card.end_date(rs.start);
+            let label = if span == 1 {
+                format!("{} · 1天", dates::month_day(rs.start))
+            } else {
+                format!(
+                    "{} – {} · {span}天",
+                    dates::month_day(rs.start),
+                    dates::month_day(end)
+                )
+            };
+            egui::Area::new(Id::unique("resize_tip"))
+                .order(Order::Tooltip)
+                .fixed_pos(p + Vec2::new(14.0, -28.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(ui.visuals().window_fill)
+                        .stroke(Stroke::new(1.0, ACCENT))
+                        .corner_radius(6)
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(label).small().strong());
+                        });
+                });
+        }
+        ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+        ctx.request_repaint();
+    }
 }
 
 impl eframe::App for App {
@@ -735,7 +917,7 @@ struct Marquee {
 impl App {
     /// Start / stop a box selection from a drag on the background of a panel.
     fn marquee_input(&mut self, background: &egui::Response) {
-        if background.drag_started() && self.dragging.is_none() {
+        if background.drag_started() && self.dragging.is_none() && self.resizing.is_none() {
             let (origin, additive) = background
                 .ctx
                 .input(|i| (i.pointer.press_origin(), i.modifiers.command));

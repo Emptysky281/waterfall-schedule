@@ -61,27 +61,28 @@ impl App {
                     }
                 }
                 if prev.clicked() {
-                    self.start = self.start.saturating_sub(days(7));
+                    self.shift_week(-1);
                 }
                 if this_week.clicked() {
-                    self.start = if self.data.settings.num_days >= 7 {
-                        monday_of(today)
-                    } else {
-                        today
-                    };
-                    self.scroll_to = Some(today);
+                    self.go_today();
                 }
                 if next.clicked() {
-                    self.start = self.start.saturating_add(days(7));
+                    self.shift_week(1);
                 }
 
                 ui.separator();
                 ui.label("从");
+                let prev_start = self.start;
                 ui.add(
                     DatePickerButton::new(&mut self.start)
                         .id_salt("start_date")
                         .calendar_week(false),
                 );
+                if self.start != prev_start {
+                    self.data.settings.start = Some(self.start);
+                    self.scroll_to = Some((self.start, Some(Align::Min)));
+                    self.mark_dirty();
+                }
                 ui.label("起显示");
                 let resp = ui.add(
                     egui::DragValue::new(&mut self.data.settings.num_days)
@@ -114,7 +115,7 @@ impl App {
                 ui.menu_button("导出", |ui| self.export_menu(ui, today));
                 if ui
                     .add(Button::new("设置").selected(self.settings_open))
-                    .on_hover_text("开机自启、新卡片的默认颜色")
+                    .on_hover_text("显示周末、开机自启、新卡片的默认颜色")
                     .clicked()
                 {
                     self.settings_open = !self.settings_open;
@@ -133,7 +134,7 @@ impl App {
         egui::Panel::bottom("status_bar").exact_size(24.0).frame(bar).show(ui, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    weak("双击卡片编辑 · Ctrl+拖动=复制 · 拖到「上/下一周」停留可翻页 · 右键卡片或日期列更多操作 · 拖空白处框选 · 选中后 Ctrl+C 复制、Del 删除 · Ctrl+F 搜索 · Ctrl+Z 撤销")
+                    weak("双击编辑 · 拖卡片右边框跨多天 · 拖空白处框选 · Ctrl+拖动复制 · 选中后 Ctrl+C / Del · 右键更多操作 · Ctrl+F 搜索 · Ctrl+Z 撤销")
                         .small(),
                 );
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -180,6 +181,9 @@ impl App {
                 open_in_explorer(dir, false);
             }
             ui.close();
+        }
+        if !self.data.settings.show_weekends {
+            ui.label(weak("导出包含日期范围内隐藏的周末").small());
         }
         ui.label(weak("导出格式为 Markdown，可直接贴进周报").small());
     }

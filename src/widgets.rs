@@ -2,7 +2,7 @@
 
 use eframe::egui::{
     self, Align, CornerRadius, CursorIcon, Frame, Id, Label, Layout, Margin, Pos2, Rect, RichText,
-    Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    Role, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 use jiff::civil::Date;
 
@@ -12,10 +12,20 @@ use crate::theme::{ACCENT, DANGER, card_base, card_shadow, color32, mix, preview
 
 /// Inner width of a date column (= width of the cards in it).
 pub const COL_W: f32 = 210.0;
+/// Equal insets for day cards and the two ends of a spanning bar.
+pub const COL_PAD: f32 = 10.0;
+/// Adjacent dates share an edge. No gutters or frame strokes affect hit testing.
+pub const COL_STRIDE: f32 = COL_W + 2.0 * COL_PAD;
 /// Width of cards in the card pool.
 pub const POOL_CARD_W: f32 = 210.0;
+/// Height of a multi-day card bar in the horizontal spanning band.
+pub const SPAN_CARD_H: f32 = 34.0;
+/// Vertical gap between lanes in the spanning band.
+pub const SPAN_GAP: f32 = 6.0;
 /// Corner radius of cards.
 const CARD_RADIUS: u8 = 8;
+/// Width of the right-edge grab strip used to resize a card across days.
+const RESIZE_EDGE_W: f32 = 10.0;
 
 /// Size of the priority badge in a card's top-right corner.
 const BADGE: Vec2 = Vec2::new(24.0, 18.0);
@@ -28,6 +38,8 @@ pub const NOTE_H: f32 = 70.0;
 pub struct ViewState<'a> {
     pub today: Date,
     pub dragging: Option<u64>,
+    /// Card whose right edge is being dragged to change its day span.
+    pub resizing: Option<u64>,
     /// Ctrl is held while dragging: dropping makes a copy.
     pub copy_drag: bool,
     /// Selected cards (click / Ctrl+click / box selection): blue outline;
@@ -47,8 +59,8 @@ pub struct ViewState<'a> {
     pub note_open: Option<Date>,
     /// Day whose note editor should grab keyboard focus this frame.
     pub focus_note: Option<Date>,
-    /// Day column to scroll into view this frame.
-    pub scroll_to: Option<Date>,
+    /// Day column to scroll into view this frame (with optional horizontal alignment).
+    pub scroll_to: Option<(Date, Option<Align>)>,
     /// Card to scroll into view (inside its day's own scrolling card list).
     pub scroll_to_card: Option<u64>,
     /// Lowercase search query; empty when not searching.
@@ -71,6 +83,8 @@ pub enum Action {
     /// Double click (or 编辑 in the menu): open the card editor.
     Edit(u64),
     StartDrag(u64),
+    /// Start dragging the right edge of a dated card to extend/shrink its span.
+    StartResize(u64),
     ToggleDone(u64),
     Duplicate(u64),
     ToPool(u64),
@@ -161,6 +175,12 @@ pub fn paint_card(ui: &mut Ui, card: &Card, width: f32, overdue: bool) -> Rect {
                                 .selectable(false),
                         );
                     }
+                    if card.is_multi_day() {
+                        ui.add(
+                            Label::new(RichText::new(format!("跨 {} 天", card.span_days())).small().weak())
+                                .selectable(false),
+                        );
+                    }
                 })
                 .response
                 .rect
@@ -184,11 +204,14 @@ pub fn paint_card(ui: &mut Ui, card: &Card, width: f32, overdue: bool) -> Rect {
 
 /// The "P1" … "P5" pill. Dimmed on done cards.
 fn priority_badge(ui: &mut Ui, p: u8, done: bool, base: egui::Color32) {
-    let (rect, resp) = ui.allocate_exact_size(BADGE, Sense::hover());
-    let label = format!("P{p}");
-    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &label));
     let color = priority_color(p);
     let fill = if done { mix(base, color, 0.45) } else { color };
+    badge(ui, &format!("P{p}"), BADGE, fill, text_on(fill));
+}
+
+fn badge(ui: &mut Ui, label: &str, size: Vec2, fill: egui::Color32, ink: egui::Color32) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, label));
     let pill = rect.shrink2(Vec2::new(0.0, 1.0));
     ui.painter().rect_filled(pill, 4, fill);
     ui.painter().text(
@@ -196,7 +219,7 @@ fn priority_badge(ui: &mut Ui, p: u8, done: bool, base: egui::Color32) {
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::proportional(11.5),
-        text_on(fill),
+        ink,
     );
 }
 
@@ -261,77 +284,27 @@ fn outline_painter(ui: &Ui, card: Rect) -> egui::Painter {
     painter
 }
 
-/// A card with click (edit), drag (move / Ctrl = copy) and right-click (menu) handling.
-pub fn card_ui(
-    ui: &mut Ui,
+/// Subtle vertical grip painted on a card's right edge when hovering/resizing it.
+fn paint_resize_grip(ui: &Ui, rect: Rect, active: bool) {
+    let color = if active {
+        ACCENT
+    } else {
+        ui.visuals().weak_text_color().gamma_multiply(0.55)
+    };
+    let h = (rect.height() - 12.0).clamp(10.0, 18.0);
+    let grip = Rect::from_center_size(Pos2::new(rect.right() - 4.0, rect.center().y), Vec2::new(3.0, h));
+    ui.painter().rect_filled(grip, 2, color);
+}
+
+/// Shared right-click menu for both single-day cards and multi-day spanning bars.
+fn card_context_menu(
+    resp: &egui::Response,
     card: &Card,
-    width: f32,
     loc: Loc,
+    selected: bool,
     vs: ViewState<'_>,
     actions: &mut Vec<Action>,
-) -> Rect {
-    let overdue = !card.done && matches!(loc, Loc::Day(d) if d < vs.today);
-    let searching = !vs.search.is_empty();
-    let hit = searching
-        && (card.matches(vs.search)
-            || matches!(loc, Loc::Day(d) if dates::search_text(d).contains(vs.search)));
-    let being_moved = vs.dragging.is_some() && vs.drag_group.contains(&card.id) && !vs.copy_drag;
-    let selected = vs.selection.contains(&card.id);
-
-    let rect = ui
-        .scope(|ui| {
-            if being_moved {
-                ui.multiply_opacity(0.3);
-            } else if searching && !hit {
-                ui.multiply_opacity(0.35);
-            }
-            paint_card(ui, card, width, overdue)
-        })
-        .inner;
-
-    let mut resp = ui.interact(rect, Id::unique(("card", card.id)), Sense::click_and_drag());
-    let outline = outline_painter(ui, rect);
-    if vs.dragging.is_none() {
-        if resp.hovered() {
-            outline.rect_stroke(
-                rect,
-                CARD_RADIUS,
-                Stroke::new(1.5, ACCENT.gamma_multiply(0.6)),
-                StrokeKind::Outside,
-            );
-        }
-        resp = resp.on_hover_cursor(CursorIcon::Grab);
-        if overdue {
-            resp = resp.on_hover_text("逾期未完成");
-        }
-    }
-    if vs.scroll_to_card == Some(card.id) {
-        ui.scroll_to_rect(rect, Some(Align::Center));
-    }
-    if hit || selected {
-        outline.rect_stroke(rect, CARD_RADIUS, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
-    }
-
-    // Visible part only: a card scrolled out of view can't be box-selected.
-    let visible = rect.intersect(ui.clip_rect());
-    if visible.is_positive() {
-        vs.card_rects.borrow_mut().push((card.id, visible));
-    }
-
-    if resp.drag_started() {
-        actions.push(Action::StartDrag(card.id));
-    }
-    // Single click selects; double click opens the editor. (The first click of a
-    // double click has already selected it.) Ctrl+click adds to / removes from
-    // the selection.
-    let ctrl = ui.input(|i| i.modifiers.command);
-    if resp.double_clicked() && !ctrl {
-        actions.push(Action::Edit(card.id));
-    } else if resp.clicked() {
-        actions.push(if ctrl { Action::ToggleSelect(card.id) } else { Action::Select(card.id) });
-    }
-
-    // With several cards selected, the menu of one of them acts on all of them.
+) {
     let id = card.id;
     let group = if selected && vs.selection.len() > 1 { vs.selection.len() } else { 1 };
     let done = if group > 1 { vs.selection_all_done } else { card.done };
@@ -388,7 +361,305 @@ pub fn card_ui(
             ui.close();
         }
     });
+}
 
+/// A card with click (select), double-click (edit), drag (move / Ctrl = copy),
+/// right-edge drag (stretch across days) and right-click (menu) handling.
+pub fn card_ui(
+    ui: &mut Ui,
+    card: &Card,
+    width: f32,
+    loc: Loc,
+    vs: ViewState<'_>,
+    actions: &mut Vec<Action>,
+) -> Rect {
+    let overdue = matches!(loc, Loc::Day(d) if card.is_overdue(d, vs.today));
+    let searching = !vs.search.is_empty();
+    let hit = searching
+        && (card.matches(vs.search)
+            || matches!(loc, Loc::Day(d) if card.matches_date(d, vs.search)));
+    let being_moved = vs.dragging.is_some() && vs.drag_group.contains(&card.id) && !vs.copy_drag;
+    let being_resized = vs.resizing == Some(card.id);
+    let selected = vs.selection.contains(&card.id);
+
+    let rect = ui
+        .scope(|ui| {
+            if being_moved {
+                ui.multiply_opacity(0.3);
+            } else if searching && !hit {
+                ui.multiply_opacity(0.35);
+            }
+            paint_card(ui, card, width, overdue)
+        })
+        .inner;
+
+    let mut resp = ui.interact(rect, Id::unique(("card", card.id)), Sense::click_and_drag());
+    let can_resize = matches!(loc, Loc::Day(_));
+    let on_right_edge = |p: Pos2| can_resize && p.x >= rect.right() - RESIZE_EDGE_W;
+    let hovering_edge = resp.hovered() && vs.pointer.is_some_and(on_right_edge);
+
+    let outline = outline_painter(ui, rect);
+    if vs.dragging.is_none() && vs.resizing.is_none() {
+        if resp.hovered() {
+            outline.rect_stroke(
+                rect,
+                CARD_RADIUS,
+                Stroke::new(1.5, ACCENT.gamma_multiply(0.6)),
+                StrokeKind::Outside,
+            );
+        }
+        if hovering_edge {
+            paint_resize_grip(ui, rect, true);
+            resp = resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
+            let tip = if overdue {
+                "逾期未完成 · 拖动右边框可跨多天"
+            } else {
+                "拖动右边框可跨多天"
+            };
+            resp = resp.on_hover_text(tip);
+        } else {
+            if can_resize && resp.hovered() {
+                paint_resize_grip(ui, rect, false);
+            }
+            resp = resp.on_hover_cursor(CursorIcon::Grab);
+            if overdue {
+                resp = resp.on_hover_text("逾期未完成");
+            }
+        }
+    } else if being_resized {
+        paint_resize_grip(ui, rect, true);
+    }
+    if vs.scroll_to_card == Some(card.id) {
+        ui.scroll_to_rect(rect, Some(Align::Center));
+    }
+    if hit || selected || being_resized {
+        outline.rect_stroke(rect, CARD_RADIUS, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
+    }
+
+    // Visible part only: a card scrolled out of view can't be box-selected.
+    let visible = rect.intersect(ui.clip_rect());
+    if visible.is_positive() {
+        vs.card_rects.borrow_mut().push((card.id, visible));
+    }
+
+    if resp.drag_started() && vs.resizing.is_none() {
+        let origin = ui.input(|i| i.pointer.press_origin());
+        if origin.is_some_and(on_right_edge) {
+            actions.push(Action::StartResize(card.id));
+        } else {
+            actions.push(Action::StartDrag(card.id));
+        }
+    }
+    // Single click selects; double click opens the editor. (The first click of a
+    // double click has already selected it.) Ctrl+click adds to / removes from
+    // the selection.
+    let ctrl = ui.input(|i| i.modifiers.command);
+    if resp.double_clicked() && !ctrl {
+        actions.push(Action::Edit(card.id));
+    } else if resp.clicked() {
+        actions.push(if ctrl { Action::ToggleSelect(card.id) } else { Action::Select(card.id) });
+    }
+
+    card_context_menu(&resp, card, loc, selected, vs, actions);
+    rect
+}
+
+/// A multi-day card rendered as a horizontal bar spanning across `rect`.
+#[allow(clippy::too_many_arguments)]
+pub fn span_card_ui(
+    ui: &mut Ui,
+    card: &Card,
+    start: Date,
+    rect: Rect,
+    clipped_left: bool,
+    clipped_right: bool,
+    vs: ViewState<'_>,
+    actions: &mut Vec<Action>,
+) -> Rect {
+    let overdue = card.is_overdue(start, vs.today);
+    let searching = !vs.search.is_empty();
+    let hit = searching && (card.matches(vs.search) || card.matches_date(start, vs.search));
+    let being_moved = vs.dragging.is_some() && vs.drag_group.contains(&card.id) && !vs.copy_drag;
+    let being_resized = vs.resizing == Some(card.id);
+    let selected = vs.selection.contains(&card.id);
+
+    let accent = color32(card.color);
+    let visuals = ui.visuals().clone();
+    let base = card_base(&visuals);
+    let dark = visuals.dark_mode;
+    let tint = match (card.done, dark) {
+        (true, _) => 0.06,
+        (false, true) => 0.17,
+        (false, false) => 0.12,
+    };
+    let fill = mix(base, accent, tint);
+    let stroke = if overdue {
+        Stroke::new(1.5, DANGER)
+    } else {
+        Stroke::new(1.0, mix(base, accent, if dark { 0.36 } else { 0.34 }))
+    };
+    let radius = CornerRadius {
+        nw: if clipped_left { 0 } else { CARD_RADIUS },
+        sw: if clipped_left { 0 } else { CARD_RADIUS },
+        ne: if clipped_right { 0 } else { CARD_RADIUS },
+        se: if clipped_right { 0 } else { CARD_RADIUS },
+    };
+
+    let visible = rect.intersect(ui.clip_rect());
+    let continues_left = clipped_left || visible.left() > rect.left();
+    let continues_right = clipped_right || visible.right() < rect.right();
+    {
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+        if being_moved {
+            child.multiply_opacity(0.3);
+        } else if searching && !hit {
+            child.multiply_opacity(0.35);
+        }
+        // Paint shadow + bar background + border to the exact `rect`.
+        let shadow = card_shadow(&visuals);
+        child.painter().add(shadow.as_shape(rect, radius));
+        child
+            .painter()
+            .rect(rect, radius, fill, stroke, StrokeKind::Inside);
+
+        // Left accent strip (only on the real start edge; clipped-left shows a continuation cue).
+        if !clipped_left {
+            let strip = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 4.0, rect.max.y));
+            let strip_color = if card.done { mix(base, accent, 0.5) } else { accent };
+            child.painter().rect_filled(
+                strip,
+                CornerRadius {
+                    nw: CARD_RADIUS,
+                    sw: CARD_RADIUS,
+                    ne: 0,
+                    se: 0,
+                },
+                strip_color,
+            );
+        }
+
+        // Keep the title in view when the start of a long bar scrolls off screen.
+        // Only the text follows the viewport; the resize handle stays at the real end.
+        let content_rect = visible.shrink2(Vec2::new(14.0, 3.0));
+        if content_rect.width() >= 40.0 && content_rect.height() > 0.0 {
+            let mut content = child.new_child(UiBuilder::new().max_rect(content_rect));
+            content.set_clip_rect(content_rect);
+            content.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if continues_right {
+                    ui.add(Label::new(RichText::new("›").strong().weak()).selectable(false));
+                }
+                if content_rect.width() >= 140.0 {
+                    if let Some(p) = card.priority {
+                        priority_badge(ui, p, card.done, base);
+                    }
+                    let ink = if card.done { visuals.weak_text_color() } else { visuals.text_color() };
+                    badge(
+                        ui,
+                        &format!("{} 天", card.span_days()),
+                        Vec2::new(38.0, 20.0),
+                        mix(fill, ink, 0.10),
+                        mix(fill, ink, 0.85),
+                    );
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if continues_left {
+                        ui.add(Label::new(RichText::new("‹").strong().weak()).selectable(false));
+                    }
+                    let text = if card.done {
+                        RichText::new(format!("✓ {}", card.display_title()))
+                            .strikethrough()
+                            .weak()
+                    } else {
+                        RichText::new(card.display_title()).strong()
+                    };
+                    ui.add(Label::new(text).truncate().selectable(false));
+                    if !card.detail.trim().is_empty() && ui.available_width() > 90.0 {
+                        let first_line = card
+                            .detail
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .unwrap_or("");
+                        if !first_line.is_empty() {
+                            ui.add(
+                                Label::new(RichText::new(format!("· {first_line}")).small()
+                                .color(mix(fill, visuals.text_color(), 0.65)))
+                                    .truncate()
+                                    .selectable(false),
+                            );
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    let mut resp = ui.interact(rect, Id::unique(("card", card.id)), Sense::click_and_drag());
+    let can_resize = !clipped_right;
+    let on_right_edge = |p: Pos2| can_resize && p.x >= rect.right() - RESIZE_EDGE_W;
+    let hovering_edge = resp.hovered() && vs.pointer.is_some_and(on_right_edge);
+
+    // Always show a faint grip on the right edge of multi-day bars so resizing is discoverable.
+    if can_resize {
+        paint_resize_grip(ui, rect, hovering_edge || being_resized);
+    }
+
+    let outline = outline_painter(ui, rect);
+    if vs.dragging.is_none() && vs.resizing.is_none() {
+        if resp.hovered() {
+            outline.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.5, ACCENT.gamma_multiply(0.6)),
+                StrokeKind::Outside,
+            );
+        }
+        if hovering_edge {
+            resp = resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
+            resp = resp.on_hover_text("拖动右边框调整跨度天数");
+        } else {
+            resp = resp.on_hover_cursor(CursorIcon::Grab);
+            let mut tip = format!(
+                "{}–{} · {}天",
+                dates::month_day(start),
+                dates::month_day(card.end_date(start)),
+                card.span_days()
+            );
+            if overdue {
+                tip.push_str("（逾期未完成）");
+            }
+            if !card.detail.trim().is_empty() {
+                tip.push('\n');
+                tip.push_str(&preview(&card.detail));
+            }
+            resp = resp.on_hover_text(tip);
+        }
+    }
+    if hit || selected || being_resized {
+        outline.rect_stroke(rect, radius, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
+    }
+
+    if visible.is_positive() {
+        vs.card_rects.borrow_mut().push((card.id, visible));
+    }
+
+    if resp.drag_started() && vs.resizing.is_none() {
+        let origin = ui.input(|i| i.pointer.press_origin());
+        if origin.is_some_and(on_right_edge) {
+            actions.push(Action::StartResize(card.id));
+        } else {
+            actions.push(Action::StartDrag(card.id));
+        }
+    }
+    let ctrl = ui.input(|i| i.modifiers.command);
+    if resp.double_clicked() && !ctrl {
+        actions.push(Action::Edit(card.id));
+    } else if resp.clicked() {
+        actions.push(if ctrl { Action::ToggleSelect(card.id) } else { Action::Select(card.id) });
+    }
+
+    card_context_menu(&resp, card, Loc::Day(start), selected, vs, actions);
     rect
 }
 

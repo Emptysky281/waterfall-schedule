@@ -146,9 +146,21 @@ pub struct Card {
     /// 1 (highest) ..= 5 (lowest); `None` = no priority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<u8>,
+    /// How many days this card spans (`1` = single day, the default).
+    #[serde(default = "default_span", skip_serializing_if = "is_single_day")]
+    pub span: u16,
 }
 
 pub const PRIORITIES: std::ops::RangeInclusive<u8> = 1..=5;
+pub const MAX_SPAN: u16 = 62;
+
+fn default_span() -> u16 {
+    1
+}
+
+fn is_single_day(span: &u16) -> bool {
+    *span <= 1
+}
 
 impl Card {
     /// Case-insensitive match on title or detail. `query_lower` must already be lowercase.
@@ -161,6 +173,35 @@ impl Card {
     pub fn display_title(&self) -> &str {
         let t = self.title.trim();
         if t.is_empty() { "（无标题）" } else { t }
+    }
+
+    pub fn span_days(&self) -> u16 {
+        self.span.clamp(1, MAX_SPAN)
+    }
+
+    pub fn is_multi_day(&self) -> bool {
+        self.span_days() > 1
+    }
+
+    /// Last date covered by this card when it starts on `start`.
+    pub fn end_date(&self, start: Date) -> Date {
+        start.saturating_add(dates::days(i64::from(self.span_days() - 1)))
+    }
+
+    /// Does this card (starting on `start`) cover `day`?
+    pub fn covers(&self, start: Date, day: Date) -> bool {
+        day >= start && day <= self.end_date(start)
+    }
+
+    /// A card is overdue only after its *last* covered day has passed.
+    pub fn is_overdue(&self, start: Date, today: Date) -> bool {
+        !self.done && self.end_date(start) < today
+    }
+
+    /// Does any date covered by this card match `query_lower`?
+    pub fn matches_date(&self, start: Date, query_lower: &str) -> bool {
+        (0..i64::from(self.span_days()))
+            .any(|offset| dates::search_text(start.saturating_add(dates::days(offset))).contains(query_lower))
     }
 }
 
@@ -179,10 +220,6 @@ impl Day {
     pub fn is_empty(&self) -> bool {
         self.cards.is_empty() && self.note.is_empty() && self.color.is_none()
     }
-
-    pub fn done_count(&self) -> usize {
-        self.cards.iter().filter(|c| c.done).count()
-    }
 }
 
 /// View settings (saved, but not part of undo).
@@ -190,6 +227,10 @@ impl Day {
 #[serde(default)]
 pub struct Settings {
     pub num_days: i64,
+    /// User-chosen first day of the date range; `None` follows this week's Monday.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Date>,
+    pub show_weekends: bool,
     pub pool_collapsed: bool,
     pub colors: ColorRules,
 }
@@ -198,6 +239,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             num_days: 14,
+            start: None,
+            show_weekends: true,
             pool_collapsed: false,
             colors: ColorRules::default(),
         }
@@ -232,18 +275,30 @@ pub enum Hit<'a> {
     Note(Date, &'a str),
 }
 
+/// A multi-day card laid out into a horizontal lane across `[vis_start, vis_end]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpanEntry {
+    pub id: u64,
+    pub start: Date,
+    pub end: Date,
+    pub vis_start: Date,
+    pub vis_end: Date,
+    pub lane: usize,
+}
+
 impl Data {
     pub fn new_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
     }
 
-    /// Repair what a hand-edited file could get wrong: ids and priorities.
+    /// Repair what a hand-edited file could get wrong: ids, priorities, spans.
     pub fn normalize(&mut self) {
         self.fix_next_id();
         let cards = self.pool.iter_mut().chain(self.days.values_mut().flat_map(|d| d.cards.iter_mut()));
         for card in cards {
             card.priority = card.priority.map(|p| p.clamp(*PRIORITIES.start(), *PRIORITIES.end()));
+            card.span = card.span.clamp(1, MAX_SPAN);
         }
     }
 
@@ -316,6 +371,7 @@ impl Data {
             color,
             done: false,
             priority: None,
+            span: 1,
         });
         id
     }
@@ -442,23 +498,26 @@ impl Data {
         self.days.retain(|_, d| !d.is_empty());
     }
 
-    /// Unfinished cards on dates before `today`.
+    /// Unfinished cards whose last covered day is before `today`.
     pub fn overdue_count(&self, today: Date) -> usize {
         self.days
             .range(..today)
-            .map(|(_, d)| d.cards.len() - d.done_count())
-            .sum()
+            .flat_map(|(date, d)| d.cards.iter().filter(move |c| c.is_overdue(*date, today)))
+            .count()
     }
 
-    /// Move every unfinished card dated before `today` to the end of today,
-    /// oldest first. Done cards stay where they are. Returns how many moved.
+    /// Move every overdue unfinished card (last covered day before `today`) to the
+    /// end of today, oldest first. Multi-day cards still spanning into today or
+    /// later are *not* overdue and stay where they are. Returns how many moved.
     pub fn roll_over_overdue(&mut self, today: Date) -> usize {
         let mut moved = Vec::new();
-        for (_, day) in self.days.range_mut(..today) {
-            let (done, open): (Vec<Card>, Vec<Card>) =
-                std::mem::take(&mut day.cards).into_iter().partition(|c| c.done);
-            day.cards = done;
-            moved.extend(open);
+        for (date, day) in self.days.range_mut(..today) {
+            let start = *date;
+            let (keep, overdue): (Vec<Card>, Vec<Card>) = std::mem::take(&mut day.cards)
+                .into_iter()
+                .partition(|c| !c.is_overdue(start, today));
+            day.cards = keep;
+            moved.extend(overdue);
         }
         let n = moved.len();
         if n > 0 {
@@ -467,8 +526,78 @@ impl Data {
         n
     }
 
+    /// Progress of all cards active on `date` (including multi-day cards starting
+    /// earlier and covering `date`): `(done, total, has_overdue)`.
+    pub fn day_progress(&self, date: Date, today: Date) -> (usize, usize, bool) {
+        let (mut done, mut total, mut has_overdue) = (0, 0, false);
+        for (&start, day) in self.days.range(..=date) {
+            for card in &day.cards {
+                if card.covers(start, date) {
+                    total += 1;
+                    done += usize::from(card.done);
+                    has_overdue |= card.is_overdue(start, today);
+                }
+            }
+        }
+        (done, total, has_overdue)
+    }
+
+    /// Pack only the portions of multi-day cards that cover a displayed column.
+    pub fn spanning_cards(&self, columns: &[Date]) -> Vec<SpanEntry> {
+        let (Some(&first), Some(&last)) = (columns.first(), columns.last()) else {
+            return Vec::new();
+        };
+        let mut raw: Vec<(Date, Date, u64)> = Vec::new();
+        for (&start, day) in self.days.range(..=last) {
+            for card in &day.cards {
+                if card.is_multi_day() {
+                    let end = card.end_date(start);
+                    if end >= first {
+                        raw.push((start, end, card.id));
+                    }
+                }
+            }
+        }
+        // Earliest start first; ties broken by longest span, then id.
+        raw.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+
+        let mut lane_ends: Vec<Date> = Vec::new();
+        let mut entries = Vec::with_capacity(raw.len());
+        for (start, end, id) in raw {
+            // Clip before packing: two cards overlapping only on a hidden weekend
+            // can share a lane, and weekend-only cards take no space at all.
+            let left = columns.partition_point(|&d| d < start);
+            let right = columns.partition_point(|&d| d <= end);
+            if left == right {
+                continue;
+            }
+            let vis_start = columns[left];
+            let vis_end = columns[right - 1];
+            let lane = match lane_ends.iter().position(|&le| le < vis_start) {
+                Some(i) => {
+                    lane_ends[i] = vis_end;
+                    i
+                }
+                None => {
+                    lane_ends.push(vis_end);
+                    lane_ends.len() - 1
+                }
+            };
+            entries.push(SpanEntry {
+                id,
+                start,
+                end,
+                vis_start,
+                vis_end,
+                lane,
+            });
+        }
+        entries
+    }
+
     /// Everything matching the (lowercase) query: card titles and details, notes,
-    /// and dates ("12月3日", "周三", "2026-12-03" … match everything on that day).
+    /// and dates ("12月3日", "周三", "2026-12-03" … match everything on that day,
+    /// including multi-day cards covering that day).
     /// Pool cards first, then by date (cards, then the note).
     pub fn search_all(&self, query_lower: &str) -> Vec<Hit<'_>> {
         if query_lower.is_empty() {
@@ -483,7 +612,7 @@ impl Data {
         for (date, day) in &self.days {
             let date_hit = dates::search_text(*date).contains(query_lower);
             for card in &day.cards {
-                if date_hit || card.matches(query_lower) {
+                if date_hit || card.matches(query_lower) || (card.is_multi_day() && card.matches_date(*date, query_lower)) {
                     hits.push(Hit::Card(Loc::Day(*date), card));
                 }
             }
@@ -628,9 +757,11 @@ mod tests {
             color: YELLOW,
             done: false,
             priority: None,
+            span: 1,
         })
         .unwrap();
         assert!(json.contains(r##""color":"#f0be14""##), "{json}");
+        assert!(!json.contains("span"), "default single-day span omitted: {json}");
     }
 
     #[test]
@@ -792,10 +923,77 @@ mod tests {
         let mut d: Data = serde_json::from_str(json).unwrap();
         d.fix_next_id();
         assert_eq!(d.settings.num_days, 21);
+        assert!(d.settings.show_weekends);
         assert!(!d.settings.pool_collapsed);
         assert_eq!(d.settings.colors, ColorRules::default());
         assert_eq!(d.pool[0].color, GREEN);
+        assert_eq!(d.pool[0].span_days(), 1);
         assert_eq!(d.new_id(), 8);
         assert_eq!(d.days[&date("2026-12-01")].note, "n");
+    }
+
+    #[test]
+    fn multi_day_overdue_progress_lanes_and_search() {
+        let mut d = Data::default();
+        // Multi-day card spanning Dec 1..=Dec 3 (3 days), not done.
+        let ongoing = d.add_card(Loc::Day(date("2026-12-01")), "冲刺开发".into());
+        d.card_mut(ongoing).unwrap().span = 3;
+        // Multi-day card spanning Nov 29..=Dec 1 (3 days), not done -> overdue on Dec 2.
+        let past_span = d.add_card(Loc::Day(date("2026-11-29")), "前期调研".into());
+        d.card_mut(past_span).unwrap().span = 3;
+        // Overlapping multi-day card Dec 2..=Dec 4 -> must get a separate lane from `ongoing`.
+        let overlap = d.add_card(Loc::Day(date("2026-12-02")), "联调".into());
+        d.card_mut(overlap).unwrap().span = 3;
+        // Single-day card on Dec 2 (done).
+        let single = d.add_card(Loc::Day(date("2026-12-02")), "晨会".into());
+        d.card_mut(single).unwrap().done = true;
+
+        let today = date("2026-12-02");
+        assert!(!d.card(ongoing).unwrap().is_overdue(date("2026-12-01"), today));
+        assert!(d.card(past_span).unwrap().is_overdue(date("2026-11-29"), today));
+        assert_eq!(d.overdue_count(today), 1, "only past_span is overdue on Dec 2");
+
+        // Dec 1 has past_span (overdue) and ongoing (not overdue).
+        assert_eq!(d.day_progress(date("2026-12-01"), today), (0, 2, true));
+        // Dec 2 has ongoing, overlap, and single (done); none are overdue.
+        assert_eq!(d.day_progress(date("2026-12-02"), today), (1, 3, false));
+
+        // Lane packing across [Dec 1, Dec 3]: past_span (vis Dec 1..1) and overlap (vis Dec 2..3)
+        // can share a lane; ongoing (vis Dec 1..3) needs its own lane.
+        let lanes = d.spanning_cards(&[date("2026-12-01"), today, date("2026-12-03")]);
+        assert_eq!(lanes.len(), 3);
+        let lane_of = |id: u64| lanes.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(lane_of(past_span).vis_start, date("2026-12-01"));
+        assert_eq!(lane_of(past_span).start, date("2026-11-29"));
+        assert_eq!(lane_of(overlap).vis_end, date("2026-12-03"));
+        assert_eq!(lane_of(overlap).end, date("2026-12-04"));
+        assert_ne!(lane_of(ongoing).lane, lane_of(overlap).lane);
+        assert_ne!(lane_of(past_span).lane, lane_of(ongoing).lane);
+
+        // Searching an intermediate date ("12月2日") finds `ongoing` even though it starts on Dec 1.
+        let hit_ids: Vec<u64> = d
+            .search_all("12月2日")
+            .into_iter()
+            .filter_map(|h| match h {
+                Hit::Card(_, c) => Some(c.id),
+                _ => None,
+            })
+            .collect();
+        assert!(hit_ids.contains(&ongoing), "{hit_ids:?}");
+        assert!(hit_ids.contains(&overlap), "{hit_ids:?}");
+        assert!(hit_ids.contains(&single), "{hit_ids:?}");
+
+        // Roll over overdue: moves `past_span` to today (keeping span=3), leaves `ongoing` on Dec 1!
+        assert_eq!(d.roll_over_overdue(today), 1);
+        assert_eq!(d.locate(ongoing).unwrap().0, Loc::Day(date("2026-12-01")));
+        assert_eq!(d.locate(past_span).unwrap().0, Loc::Day(today));
+        assert_eq!(d.card(past_span).unwrap().span_days(), 3);
+
+        // Hand-edited span = 0 or huge gets normalized into 1..=MAX_SPAN.
+        d.card_mut(ongoing).unwrap().span = 0;
+        d.card_mut(overlap).unwrap().span = 999;
+        d.normalize();
+        assert_eq!(d.card(ongoing).unwrap().span, 1);
+        assert_eq!(d.card(overlap).unwrap().span, MAX_SPAN);
     }
 }

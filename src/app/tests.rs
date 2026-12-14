@@ -247,16 +247,21 @@ fn hovering_next_week_while_dragging_turns_the_page() {
     let next = center_of(&h, "下一周 ›");
     drag_to(&mut h, from, next);
     steps(&mut h, 3); // 0.75 s of hovering (step = 0.25 s)
-    assert_eq!(h.state().start, date("2026-12-07"));
-    h.step(); // the page turned at the end of the last frame; lay out the new one
-    // Now drop it on a day of the new page.
+    // First dwell scrolls within the 14-day range while keeping start intact.
+    assert_eq!(h.state().start, date("2026-11-30"), "configured start date stays fixed");
+    // Move off the button while the horizontal scroll settles so a second dwell doesn't fire.
+    let off = next + Vec2::new(0.0, 50.0);
+    h.hover_at(off);
+    steps(&mut h, 4);
+    assert!(h.state().days_scroll_x > 100.0, "scrolled right into next week");
+    // Now drop it on a day of the scrolled-in week.
     let to = in_column(&h, "12月9日");
     for i in 1..=6 {
-        h.hover_at(next.lerp(to, i as f32 / 6.0));
+        h.hover_at(off.lerp(to, i as f32 / 6.0));
         h.step();
     }
     release(&mut h, to, Modifiers::NONE);
-    assert_eq!(h.state().start, date("2026-12-07"), "no further paging");
+    assert_eq!(h.state().start, date("2026-11-30"), "start date still preserved");
     assert_eq!(ids_on(&h, "2026-12-09"), vec![1]);
 }
 
@@ -1440,4 +1445,411 @@ fn right_click_menu_acts_on_the_whole_selection() {
     h.get_by_label_contains("明天").click();
     steps(&mut h, 2);
     assert_eq!(ids_on(&h, "2026-12-03"), vec![1, 2]);
+}
+
+// ----- keeping configured start date on Today / Prev / Next week -------------------------
+
+#[test]
+fn today_and_week_buttons_keep_configured_start_date() {
+    let mut h = build(
+        |d| {
+            d.settings.num_days = 30;
+            d.settings.start = Some(date("2026-12-01"));
+        },
+        |app| {
+            app.start = date("2026-12-01");
+            app.today_override = Some(date("2026-12-07"));
+        },
+    );
+    steps(&mut h, 4);
+    assert_eq!(h.state().start, date("2026-12-01"));
+
+    // Clicking "下一周 ›" scrolls right within the 30-day range without resetting `start`.
+    let scroll_before = h.state().days_scroll_x;
+    h.get_by_role_and_label(Role::Button, "下一周 ›").click();
+    steps(&mut h, 6);
+    assert_eq!(h.state().start, date("2026-12-01"), "next week keeps start date");
+    assert!(h.state().days_scroll_x > scroll_before, "scrolled right");
+
+    // Clicking "今天" keeps `start = 2026-12-01` (does NOT reset first day to 2026-12-07).
+    h.get_by_role_and_label(Role::Button, "今天").click();
+    steps(&mut h, 6);
+    assert_eq!(h.state().start, date("2026-12-01"), "today button keeps configured start");
+
+    // Clicking "‹ 上一周" from scrolled position scrolls left without changing `start`.
+    h.get_by_role_and_label(Role::Button, "‹ 上一周").click();
+    steps(&mut h, 6);
+    assert_eq!(h.state().start, date("2026-12-01"), "prev week scrolls back to start");
+    assert!(h.state().days_scroll_x < 5.0, "back at left edge");
+
+    // Clicking "‹ 上一周" once ALREADY at the left edge shifts start back a week,
+    // and clicking "今天" restores the pinned start date.
+    h.get_by_role_and_label(Role::Button, "‹ 上一周").click();
+    steps(&mut h, 3);
+    assert_eq!(h.state().start, date("2026-11-24"));
+    h.get_by_role_and_label(Role::Button, "今天").click();
+    steps(&mut h, 6);
+    assert_eq!(h.state().start, date("2026-12-01"), "today restores pinned start date");
+}
+
+// ----- multi-day spanning cards ----------------------------------------------------------
+
+#[test]
+fn dragging_right_edge_stretches_card_across_days_and_shrinks_back() {
+    let mut h = harness(); // 12-02 has 周会 (id 3)
+    steps(&mut h, 2);
+    let card_rect = h
+        .state()
+        .card_rects
+        .iter()
+        .find(|(id, _)| *id == 3)
+        .expect("周会 card rect")
+        .1;
+    let dec4_col = h
+        .state()
+        .day_col_rects
+        .iter()
+        .find(|(d, _)| *d == date("2026-12-04"))
+        .expect("12-04 col rect")
+        .1;
+
+    // Grab the right edge of 周会 (on 12-02) and drag right into 12-04 -> 3-day span.
+    let from = Pos2::new(card_rect.right() - 4.0, card_rect.center().y);
+    let to = Pos2::new(dec4_col.center().x, card_rect.center().y);
+    drag_to(&mut h, from, to);
+    assert_eq!(h.state().resizing.map(|r| r.id), Some(3));
+    assert_eq!(h.state().data.card(3).unwrap().span_days(), 3, "live preview is 3 days");
+    release(&mut h, to, Modifiers::NONE);
+    steps(&mut h, 2);
+    assert_eq!(h.state().resizing, None);
+    assert_eq!(h.state().data.card(3).unwrap().span_days(), 3);
+
+    // The spanning bar now covers from 12-02's left to 12-04's right.
+    let span_rect = h
+        .state()
+        .card_rects
+        .iter()
+        .find(|(id, _)| *id == 3)
+        .expect("周会 spanning rect")
+        .1;
+    assert!(
+        span_rect.width() > 2.0 * crate::widgets::COL_W,
+        "bar spans across columns: {span_rect:?}"
+    );
+
+    // Drag its right edge back into 12-02 -> shrinks back to a single-day card.
+    let dec2_col = h
+        .state()
+        .day_col_rects
+        .iter()
+        .find(|(d, _)| *d == date("2026-12-02"))
+        .expect("12-02 col rect")
+        .1;
+    let edge = Pos2::new(span_rect.right() - 4.0, span_rect.center().y);
+    let back = Pos2::new(dec2_col.center().x, span_rect.center().y);
+    drag_to(&mut h, edge, back);
+    release(&mut h, back, Modifiers::NONE);
+    steps(&mut h, 2);
+    assert_eq!(h.state().data.card(3).unwrap().span_days(), 1);
+
+    // Undo restores the 3-day span; another undo restores the original 1-day card.
+    ctrl(&mut h, Key::Z);
+    assert_eq!(h.state().data.card(3).unwrap().span_days(), 3);
+    ctrl(&mut h, Key::Z);
+    assert_eq!(h.state().data.card(3).unwrap().span_days(), 1);
+}
+
+#[test]
+fn escape_cancels_right_edge_resize() {
+    let mut h = harness();
+    steps(&mut h, 2);
+    let card_rect = h.state().card_rects.iter().find(|(id, _)| *id == 3).unwrap().1;
+    let dec4_col = h
+        .state()
+        .day_col_rects
+        .iter()
+        .find(|(d, _)| *d == date("2026-12-04"))
+        .unwrap()
+        .1;
+    let from = Pos2::new(card_rect.right() - 4.0, card_rect.center().y);
+    let to = Pos2::new(dec4_col.center().x, card_rect.center().y);
+    drag_to(&mut h, from, to);
+    assert_eq!(h.state().data.card(3).unwrap().span_days(), 3);
+    h.key_press(Key::Escape);
+    steps(&mut h, 2);
+    assert_eq!(h.state().resizing, None);
+    assert_eq!(h.state().data.card(3).unwrap().span_days(), 1, "reverted on Esc");
+}
+
+#[test]
+fn ongoing_multi_day_card_is_not_overdue_in_toolbar() {
+    let mut h = harness_with(|d| {
+        // Starts on 12-01 (yesterday), spans 3 days (12-01..12-03); today is 12-02.
+        let id = d.add_card(Loc::Day(date("2026-12-01")), "跨天任务".into());
+        d.card_mut(id).unwrap().span = 3;
+    });
+    steps(&mut h, 2);
+    assert!(
+        h.query_by_label_contains("逾期").is_none(),
+        "still in progress through tomorrow, not overdue"
+    );
+}
+
+#[test]
+fn spanning_card_supports_double_click_drag_and_overdue_rollover() {
+    let mut h = harness_with(|d| {
+        // Ongoing multi-day card (12-01..12-03, today = 12-02) -> not overdue.
+        let a = d.add_card(Loc::Day(date("2026-12-01")), "持续开发".into());
+        d.card_mut(a).unwrap().span = 3;
+        // Expired multi-day card (11-29..12-01, today = 12-02) -> overdue.
+        let b = d.add_card(Loc::Day(date("2026-11-29")), "已结束调研".into());
+        d.card_mut(b).unwrap().span = 3;
+    });
+    steps(&mut h, 2);
+
+    // Only the expired multi-day card counts as overdue (1 card).
+    h.get_by_role_and_label(Role::Button, "逾期 1 张 → 移到今天").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().data.locate(5).map(|(l, _)| l), Some(Loc::Day(date("2026-12-01"))));
+    assert_eq!(h.state().data.locate(6).map(|(l, _)| l), Some(Loc::Day(date("2026-12-02"))));
+    assert_eq!(h.state().data.card(6).unwrap().span_days(), 3, "span preserved after rollover");
+
+    // Dragging the body of the spanning bar (id 5) moves it to 12-03 while preserving its 3-day span.
+    let bar = h.state().card_rects.iter().find(|(id, _)| *id == 5).unwrap().1;
+    let from = bar.center();
+    let to = in_column(&h, "12月3日");
+    drag_to(&mut h, from, to);
+    release(&mut h, to, Modifiers::NONE);
+    steps(&mut h, 2);
+    assert_eq!(h.state().data.locate(5).map(|(l, _)| l), Some(Loc::Day(date("2026-12-03"))));
+    assert_eq!(h.state().data.card(5).unwrap().span_days(), 3);
+
+    // Double-clicking the spanning bar opens the card editor.
+    double_click(&mut h, "持续开发");
+    assert_eq!(h.state().editing, Some(5));
+}
+
+#[test]
+fn days_without_spanning_cards_are_not_pushed_down() {
+    // Baseline: top of the first card in a day column when no multi-day cards exist.
+    let base_top = {
+        let mut h = harness_with(|d| {
+            d.add_card(Loc::Day(date("2026-12-04")), "无跨天日卡片".into());
+        });
+        steps(&mut h, 2);
+        h.state()
+            .card_rects
+            .iter()
+            .find(|(id, _)| *id == 5)
+            .unwrap()
+            .1
+            .top()
+    };
+
+    // Now add 2 overlapping multi-day cards on 12-01..12-02 (2 lanes),
+    // 1 multi-day card on 12-05..12-06 (1 lane), and single-day cards on 12-02, 12-04, 12-05.
+    let mut h = harness_with(|d| {
+        let s1 = d.add_card(Loc::Day(date("2026-12-01")), "跨天一".into()); // id 5
+        d.card_mut(s1).unwrap().span = 2;
+        let s2 = d.add_card(Loc::Day(date("2026-12-01")), "跨天二".into()); // id 6
+        d.card_mut(s2).unwrap().span = 2;
+        let s3 = d.add_card(Loc::Day(date("2026-12-05")), "跨天三".into()); // id 7
+        d.card_mut(s3).unwrap().span = 2;
+        d.add_card(Loc::Day(date("2026-12-04")), "无跨天日卡片".into()); // id 8
+        d.add_card(Loc::Day(date("2026-12-05")), "单跨天日卡片".into()); // id 9
+    });
+    steps(&mut h, 2);
+
+    let rect_of = |id: u64| {
+        h.state()
+            .card_rects
+            .iter()
+            .find(|(cid, _)| *cid == id)
+            .unwrap_or_else(|| panic!("missing rect for card {id}"))
+            .1
+    };
+    let s1 = rect_of(5);
+    let s2 = rect_of(6);
+    let s3 = rect_of(7);
+    let on_two_lane_day = rect_of(3); // 周会 on 12-02 (2 spanning lanes)
+    let on_zero_lane_day = rect_of(8); // on 12-04 (0 spanning lanes)
+    let on_one_lane_day = rect_of(9); // on 12-05 (1 spanning lane)
+
+    // 12-04 has no multi-day cards: its card stays right at the baseline top.
+    assert!(
+        (on_zero_lane_day.top() - base_top).abs() < 1.0,
+        "uncovered day should start at top ({base_top}), got {}",
+        on_zero_lane_day.top()
+    );
+    // 12-02 has 2 lanes: its first single-day card sits strictly below both bars.
+    assert!(
+        on_two_lane_day.top() > s1.bottom().max(s2.bottom()),
+        "2-lane day card should sit below both bars"
+    );
+    // 12-05 has only 1 lane: strictly below its own bar, and strictly higher than the 2-lane day.
+    assert!(on_one_lane_day.top() > s3.bottom(), "1-lane day card sits below its bar");
+    assert!(
+        on_one_lane_day.top() < on_two_lane_day.top() - 20.0,
+        "1-lane day ({}) should sit higher than 2-lane day ({})",
+        on_one_lane_day.top(),
+        on_two_lane_day.top()
+    );
+}
+
+#[test]
+fn spanning_bar_aligns_with_day_cards_on_a_continuous_grid() {
+    use crate::widgets::COL_STRIDE;
+    let h = harness_with(|d| {
+        d.card_mut(3).unwrap().span = 2;
+        let end = date("2026-12-03");
+        d.days.entry(end).or_default().color = Some(BLUE);
+        d.add_card(Loc::Day(end), "结束日".into());
+        d.add_card(Loc::Day(date("2026-12-04")), "普通日期".into());
+    });
+    let cols = &h.state().day_col_rects;
+    for pair in cols.windows(2) {
+        let (a, b) = (pair[0].1, pair[1].1);
+        assert!((a.right() - b.left()).abs() < 0.5, "gap between {a:?} and {b:?}");
+        assert!((a.width() - COL_STRIDE).abs() < 0.5, "incorrect stride: {a:?}");
+    }
+    let rect = |id| h.state().card_rects.iter().find(|(cid, _)| *cid == id).unwrap().1;
+    let bar = rect(3);
+    assert!((bar.left() - rect(4).left()).abs() < 0.5);
+    assert!((bar.right() - rect(5).right()).abs() < 0.5);
+    assert!((bar.top() - rect(6).top()).abs() < 0.5);
+    assert!(bar.contains_rect(h.get_by_label("2 天").rect()));
+}
+
+#[test]
+fn long_span_keeps_its_title_in_view_when_scrolled() {
+    let h = build(
+        |d| {
+            let id = d.add_card(Loc::Day(date("2026-11-30")), "长任务".into());
+            d.card_mut(id).unwrap().span = 14;
+        },
+        |app| app.today_override = Some(date("2026-12-07")),
+    );
+    assert!(h.state().day_col_rects[0].1.right() < 0.0);
+    let bar = h.state().card_rects.iter().find(|(id, _)| *id == 5).unwrap().1;
+    assert!(bar.contains_rect(h.get_by_label("长任务").rect()));
+    assert!(bar.contains_rect(h.get_by_label("14 天").rect()));
+}
+
+// ----- weekend visibility -------------------------------------------------------
+
+#[test]
+fn weekend_setting_roundtrips_without_changing_cards_or_notes() {
+    let sat = date("2026-12-05");
+    let mut h = harness_with(|d| {
+        d.add_card(Loc::Day(sat), "周末读书".into());
+        d.days.get_mut(&sat).unwrap().note = "还书".into();
+    });
+    let original = h.state().data.days[&sat].clone();
+    assert!(h.query_by_label("周末读书").is_some());
+    h.get_by_label("设置").click();
+    steps(&mut h, 3);
+    h.get_by_label("显示周末").click();
+    steps(&mut h, 3);
+    let app = h.state();
+    assert!(!app.data.settings.show_weekends);
+    assert_eq!(app.day_col_rects.len(), 10);
+    assert!(app.day_col_rects.iter().all(|(d, _)| !crate::dates::is_weekend(*d)));
+    assert!(h.query_by_label("周末读书").is_none());
+    assert_eq!(note_editors(&h), 0);
+    assert!(!app.history.can_undo());
+    let saved = serde_json::to_vec(&app.data).unwrap();
+    let restored: Data = serde_json::from_slice(&saved).unwrap();
+    assert!(!restored.settings.show_weekends);
+    assert_eq!(restored.days[&sat], original);
+    h.get_by_label("显示周末").click();
+    steps(&mut h, 3);
+    assert_eq!(h.state().day_col_rects.len(), 14);
+    assert!(h.query_by_label("周末读书").is_some());
+    assert_eq!(note_editors(&h), 1);
+}
+
+#[test]
+fn weekday_resize_friday_to_monday_counts_calendar_days() {
+    let mut h = harness_with(|d| {
+        d.settings.show_weekends = false;
+        d.add_card(Loc::Day(date("2026-12-04")), "周五任务".into());
+    });
+    let friday = h.state().card_rects.iter().find(|(id, _)| *id == 5).unwrap().1;
+    let monday = h.state().day_col_rects[5];
+    assert_eq!(monday.0, date("2026-12-07"));
+    let from = Pos2::new(friday.right() - 4.0, friday.center().y);
+    let to = Pos2::new(monday.1.center().x, friday.center().y);
+    drag_and_drop(&mut h, from, to);
+    assert_eq!(h.state().data.card(5).unwrap().span_days(), 4);
+    let bar = h.state().card_rects.iter().find(|(id, _)| *id == 5).unwrap().1;
+    assert!((bar.width() - COL_W - crate::widgets::COL_STRIDE).abs() < 1.0);
+    ctrl(&mut h, Key::Z);
+    assert_eq!(h.state().data.card(5).unwrap().span_days(), 1);
+    assert!(!h.state().data.settings.show_weekends);
+}
+
+#[test]
+fn hidden_weekend_does_not_reserve_a_spanning_lane() {
+    let h = harness_with(|d| {
+        d.settings.show_weekends = false;
+        for (start, title, span) in [
+            ("2026-12-04", "周五至周日", 3),
+            ("2026-12-05", "只有周末", 2),
+            ("2026-12-05", "周六至周一", 3),
+        ] {
+            let id = d.add_card(Loc::Day(date(start)), title.into());
+            d.card_mut(id).unwrap().span = span;
+        }
+    });
+    let friday = h.get_by_label("周五至周日").rect();
+    let monday = h.get_by_label("周六至周一").rect();
+    assert_eq!(friday.top(), monday.top());
+    assert!(friday.right() < monday.left());
+    assert!(h.query_by_label("只有周末").is_none());
+}
+
+#[test]
+fn weekend_search_reveals_only_the_matching_date_temporarily() {
+    let mut h = harness_with(|d| {
+        d.settings.show_weekends = false;
+        d.days.entry(date("2026-12-06")).or_default().note = "周日看展".into();
+    });
+    search_for(&mut h, "看展");
+    h.get_by_label_contains("周日看展").click();
+    steps(&mut h, 4);
+    assert!(h.query_by_label("12月6日").is_some());
+    assert!(h.query_by_label("12月5日").is_none());
+    assert_eq!(note_editors(&h), 1);
+    h.get_by_role_and_label(Role::Button, "✖").click();
+    steps(&mut h, 3);
+    assert!(h.query_by_label("12月6日").is_none());
+    assert!(!h.state().data.settings.show_weekends);
+}
+
+#[test]
+fn weekend_only_range_can_be_restored_in_place() {
+    let mut h = build(|d| d.settings.show_weekends = false, |app| {
+        app.start = date("2026-12-05");
+        app.data.settings.num_days = 2;
+    });
+    assert!(h.state().day_col_rects.is_empty());
+    h.get_by_role_and_label(Role::Button, "显示周末").click();
+    steps(&mut h, 3);
+    assert_eq!(h.state().day_col_rects.len(), 2);
+    assert_eq!(h.state().start, date("2026-12-05"));
+}
+
+#[test]
+fn weekday_week_buttons_move_five_columns() {
+    let mut h = build(|d| d.settings.show_weekends = false, |app| {
+        app.data.settings.num_days = 28;
+    });
+    h.get_by_role_and_label(Role::Button, "下一周 ›").click();
+    steps(&mut h, 12);
+    // egui leaves a small margin when aligning a column to the left edge.
+    let first_full = h.state().day_col_rects.iter().find(|(_, r)| r.left() >= 0.0).unwrap();
+    assert_eq!(first_full.0, date("2026-12-07"));
+    h.get_by_role_and_label(Role::Button, "‹ 上一周").click();
+    steps(&mut h, 12);
+    assert!(h.state().days_scroll_x < 5.0);
 }

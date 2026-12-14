@@ -6,7 +6,7 @@ use egui_extras::DatePickerButton;
 use super::{App, weak};
 use crate::dates;
 use crate::history::EditKind;
-use crate::model::Loc;
+use crate::model::{Loc, MAX_SPAN};
 use crate::theme::{DANGER, ghost_button, primary_button};
 use crate::widgets::{Action, color_choice, color_choice_opt, dialog, priority_choice};
 
@@ -29,6 +29,7 @@ impl App {
         let mut close = false;
         let mut text_changed = false;
         let mut color_changed = false;
+        let mut span_changed = false;
         let mut other_changed = false;
         let mut action: Option<Action> = None;
         let focus = std::mem::take(&mut self.focus_editor);
@@ -83,12 +84,33 @@ impl App {
                     ui.horizontal(|ui| {
                         let where_ = match loc {
                             Loc::Pool => "卡片栏（未分配）".to_owned(),
+                            Loc::Day(d) if card.is_multi_day() => format!(
+                                "{} – {}",
+                                dates::month_day_weekday(d),
+                                dates::month_day_weekday(card.end_date(d))
+                            ),
                             Loc::Day(d) => dates::full(d),
                         };
                         ui.label(where_);
                         if ui.small_button("改日期…").clicked() {
                             action = Some(Action::PickDate(id));
                         }
+                    });
+                    ui.end_row();
+
+                    field_label(ui, "跨度");
+                    ui.horizontal(|ui| {
+                        let mut span = card.span_days();
+                        let resp = ui.add(
+                            egui::DragValue::new(&mut span)
+                                .range(1..=MAX_SPAN)
+                                .suffix(" 天"),
+                        );
+                        if resp.changed() {
+                            card.span = span;
+                            span_changed = true;
+                        }
+                        ui.label(weak("可拖动卡片右边框调整").small());
                     });
                     ui.end_row();
                 });
@@ -127,6 +149,9 @@ impl App {
         if color_changed {
             // Mergeable: dragging around in the color picker is one undo step.
             self.changed(EditKind::CardColor(id));
+        }
+        if span_changed {
+            self.changed(EditKind::CardSpan(id));
         }
         if other_changed {
             self.changed(EditKind::Discrete);

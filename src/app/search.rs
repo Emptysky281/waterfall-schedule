@@ -42,6 +42,9 @@ impl App {
         if std::mem::take(&mut self.focus_search) {
             resp.request_focus();
         }
+        if resp.changed() {
+            self.search_weekend = None;
+        }
         if resp.changed() || resp.gained_focus() {
             self.search_popup = !self.search.trim().is_empty();
         }
@@ -61,6 +64,7 @@ impl App {
 
     fn clear_search(&mut self) {
         self.search.clear();
+        self.search_weekend = None;
         self.search_popup = false;
     }
 
@@ -72,8 +76,25 @@ impl App {
             .map(|hit| match hit {
                 Hit::Card(loc, card) => {
                     let place = match loc {
-                        Loc::Pool => "卡片栏".to_owned(),
-                        Loc::Day(d) => dates::month_day_weekday(d),
+                        Loc::Pool => {
+                            if card.is_multi_day() {
+                                format!("卡片栏 · {}天", card.span_days())
+                            } else {
+                                "卡片栏".to_owned()
+                            }
+                        }
+                        Loc::Day(d) => {
+                            if card.is_multi_day() {
+                                format!(
+                                    "{}–{}（{}天）",
+                                    dates::month_day(d),
+                                    dates::month_day(card.end_date(d)),
+                                    card.span_days()
+                                )
+                            } else {
+                                dates::month_day_weekday(d)
+                            }
+                        }
                     };
                     // If only the detail matched, show where.
                     let sub = match snippet(&card.detail, &query) {
@@ -153,6 +174,11 @@ impl App {
     /// Show a search result: jump to its date (or open the card pool) and open it.
     fn activate(&mut self, target: Target) {
         self.search_popup = false;
+        self.search_weekend = match target {
+            Target::Card(Loc::Day(d), _) | Target::Note(d)
+                if !self.data.settings.show_weekends && dates::is_weekend(d) => Some(d),
+            _ => None,
+        };
         match target {
             Target::Card(Loc::Day(date), id) => {
                 self.reveal(date);

@@ -4,14 +4,54 @@ use std::fmt::Write as _;
 
 use jiff::civil::Date;
 
-use crate::dates::month_day_weekday;
-use crate::model::Data;
+use crate::dates::{month_day, month_day_weekday};
+use crate::model::{Card, Data};
+
+fn write_card(out: &mut String, card: &Card, start: Date) {
+    let check = if card.done { 'x' } else { ' ' };
+    let priority = card.priority.map(|p| format!("[P{p}] ")).unwrap_or_default();
+    let span = if card.is_multi_day() {
+        format!(
+            "（{}–{}，{}天）",
+            month_day(start),
+            month_day(card.end_date(start)),
+            card.span_days()
+        )
+    } else {
+        String::new()
+    };
+    let _ = writeln!(out, "- [{check}] {priority}{}{span}", card.display_title());
+    for line in card.detail.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let _ = writeln!(out, "  - {line}");
+    }
+}
 
 /// Markdown for every day in `from..=to` that has cards or a note.
 pub fn markdown(data: &Data, from: Date, to: Date) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# 日程 {from} ~ {to}\n");
     let (mut total, mut done) = (0, 0);
+
+    // Multi-day cards that started before `from` and still reach into `from..=to`.
+    let carried: Vec<(Date, &Card)> = data
+        .days
+        .range(..from)
+        .flat_map(|(&start, day)| {
+            day.cards
+                .iter()
+                .filter(move |c| c.is_multi_day() && c.end_date(start) >= from)
+                .map(move |c| (start, c))
+        })
+        .collect();
+    if !carried.is_empty() {
+        out.push_str("## 延续自之前\n\n");
+        for (start, card) in carried {
+            total += 1;
+            done += usize::from(card.done);
+            write_card(&mut out, card, start);
+        }
+        out.push('\n');
+    }
 
     for (date, day) in data.days.range(from..=to) {
         if day.is_empty() {
@@ -21,12 +61,7 @@ pub fn markdown(data: &Data, from: Date, to: Date) -> String {
         for card in &day.cards {
             total += 1;
             done += usize::from(card.done);
-            let check = if card.done { 'x' } else { ' ' };
-            let priority = card.priority.map(|p| format!("[P{p}] ")).unwrap_or_default();
-            let _ = writeln!(out, "- [{check}] {priority}{}", card.display_title());
-            for line in card.detail.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                let _ = writeln!(out, "  - {line}");
-            }
+            write_card(&mut out, card, *date);
         }
         let note = day.note.trim();
         if !note.is_empty() {
@@ -96,5 +131,20 @@ mod tests {
     fn empty_range() {
         let md = markdown(&Data::default(), date("2026-11-30"), date("2026-12-06"));
         assert!(md.ends_with("（这段时间没有安排）\n"));
+    }
+
+    #[test]
+    fn multi_day_cards_in_export() {
+        let mut d = Data::default();
+        let carried = d.add_card(Loc::Day(date("2026-11-28")), "跨周任务".into());
+        d.card_mut(carried).unwrap().span = 4; // 11-28..12-01, reaches into 11-30..12-06
+        let in_week = d.add_card(Loc::Day(date("2026-12-02")), "功能开发".into());
+        d.card_mut(in_week).unwrap().span = 3; // 12-02..12-04
+
+        let md = markdown(&d, date("2026-11-30"), date("2026-12-06"));
+        assert!(md.contains("## 延续自之前"), "{md}");
+        assert!(md.contains("跨周任务（11月28日–12月1日，4天）"), "{md}");
+        assert!(md.contains("功能开发（12月2日–12月4日，3天）"), "{md}");
+        assert!(md.contains("共 2 张卡片，已完成 0 张。"), "{md}");
     }
 }

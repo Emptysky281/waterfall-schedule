@@ -1,4 +1,4 @@
-//! The 设置 window: start at login, and the default colors for new cards.
+//! The 设置 window: calendar view, start at login, and default card colors.
 
 use std::path::Path;
 
@@ -17,6 +17,16 @@ impl App {
         }
         let mut colors_changed = false;
         let (_, close_clicked) = dialog(ctx, "settings_window", "设置", 420.0, |ui| {
+                ui.strong("日历视图");
+                let mut show = self.data.settings.show_weekends;
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut show, "显示周末").changed() {
+                        self.set_show_weekends(show);
+                    }
+                    ui.label(weak("仅控制周六、周日的显示，不影响日程数据").small());
+                });
+
+                ui.separator();
                 ui.strong("开机自启");
                 self.autostart_section(ui);
 
@@ -55,6 +65,20 @@ impl App {
         if close_clicked {
             self.settings_open = false;
         }
+    }
+
+    pub(super) fn set_show_weekends(&mut self, show: bool) {
+        self.data.settings.show_weekends = show;
+        self.search_weekend = None;
+        // Keep the leftmost day in view when the number of columns changes.
+        if let Some(date) = self.leftmost_day() {
+            self.scroll_to = Some((date, Some(egui::Align::Min)));
+        }
+        if !show {
+            // Never leave a hidden selection that can still be deleted via Del.
+            self.set_selection(Vec::new());
+        }
+        self.mark_dirty();
     }
 
     fn autostart_section(&mut self, ui: &mut Ui) {

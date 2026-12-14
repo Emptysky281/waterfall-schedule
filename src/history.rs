@@ -22,6 +22,8 @@ pub enum EditKind {
     CardText(u64),
     /// Changing a card's color.
     CardColor(u64),
+    /// Changing a card's multi-day span in the editor.
+    CardSpan(u64),
     /// Changing a date column's color.
     DayColor(Date),
 }

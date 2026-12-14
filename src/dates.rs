@@ -9,6 +9,11 @@ pub fn days(n: i64) -> Span {
     Span::new().days(n)
 }
 
+/// Signed number of days from `a` to `b` (`b - a`).
+pub fn days_between(a: Date, b: Date) -> i64 {
+    a.until(b).map(|s| i64::from(s.get_days())).unwrap_or(0)
+}
+
 pub fn today() -> Date {
     jiff::ZonedDateTime::now().date()
 }
