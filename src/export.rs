@@ -5,17 +5,17 @@ use std::fmt::Write as _;
 use jiff::civil::Date;
 
 use crate::dates::{month_day, month_day_weekday};
-use crate::model::{Card, Data};
+use crate::model::{Card, Data, WeekendWork};
 
-fn write_card(out: &mut String, card: &Card, start: Date) {
+fn write_card(out: &mut String, card: &Card, start: Date, default: WeekendWork) {
     let check = if card.done { 'x' } else { ' ' };
     let priority = card.priority.map(|p| format!("[P{p}] ")).unwrap_or_default();
     let span = if card.is_multi_day() {
         format!(
-            "（{}–{}，{}天）",
+            "（{}–{}，{}）",
             month_day(start),
             month_day(card.end_date(start)),
-            card.span_days()
+            card.duration_text(start, default)
         )
     } else {
         String::new()
@@ -48,7 +48,7 @@ pub fn markdown(data: &Data, from: Date, to: Date) -> String {
         for (start, card) in carried {
             total += 1;
             done += usize::from(card.done);
-            write_card(&mut out, card, start);
+            write_card(&mut out, card, start, data.settings.weekend_work());
         }
         out.push('\n');
     }
@@ -61,7 +61,7 @@ pub fn markdown(data: &Data, from: Date, to: Date) -> String {
         for card in &day.cards {
             total += 1;
             done += usize::from(card.done);
-            write_card(&mut out, card, *date);
+            write_card(&mut out, card, *date, data.settings.weekend_work());
         }
         let note = day.note.trim();
         if !note.is_empty() {

@@ -6,7 +6,7 @@ use egui_extras::DatePickerButton;
 use super::{App, weak};
 use crate::dates;
 use crate::history::EditKind;
-use crate::model::{Loc, MAX_SPAN};
+use crate::model::{Loc, MAX_SPAN, WeekendWork};
 use crate::theme::{DANGER, ghost_button, primary_button};
 use crate::widgets::{Action, color_choice, color_choice_opt, dialog, priority_choice};
 
@@ -33,6 +33,7 @@ impl App {
         let mut other_changed = false;
         let mut action: Option<Action> = None;
         let focus = std::mem::take(&mut self.focus_editor);
+        let default = self.data.settings.weekend_work();
         let data = &mut self.data;
 
         let (_, close_clicked) = dialog(ctx, "card_editor", "编辑卡片", 400.0, |ui| {
@@ -110,7 +111,38 @@ impl App {
                             card.span = span;
                             span_changed = true;
                         }
-                        ui.label(weak("可拖动卡片右边框调整").small());
+                        match loc {
+                            Loc::Day(start) if card.is_multi_day() => {
+                                let count = card.counted_days(start, default);
+                                let policy = card.weekend_work.unwrap_or(default);
+                                ui.label(weak(format!("计入 {count} 天 · {}", policy.label())).small())
+                                    .on_hover_text("跨度按自然日计算。周末规则只影响统计，不改变起止日期。");
+                            }
+                            _ => {
+                                ui.label(weak("周末规则仅影响跨天任务的统计").small());
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    field_label(ui, "周末");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (choice, tip) in [
+                            (None, "自动跟随设置中的「周末不工作」选项"),
+                            (Some(WeekendWork::Off), "只统计周一至周五"),
+                            (Some(WeekendWork::Saturday), "统计周一至周六，周日休息"),
+                            (Some(WeekendWork::Both), "每天都计入统计"),
+                        ] {
+                            let label = choice.map_or("跟随全局", WeekendWork::label);
+                            let mut text = RichText::new(label);
+                            if choice == card.weekend_work {
+                                text = text.strong();
+                            }
+                            other_changed |= ui.selectable_value(&mut card.weekend_work, choice, text)
+                                .on_hover_text(tip)
+                                .changed();
+                        }
                     });
                     ui.end_row();
                 });

@@ -9,11 +9,11 @@ use jiff::civil::Date;
 
 use super::{App, weak};
 use crate::dates::{self, days};
-use crate::model::{Day, Loc, Rgb};
+use crate::model::{Card, Data, Day, Loc, Rgb, SpanEntry};
 use crate::theme::{ACCENT, DANGER, WEEKEND, color32, mix, pill};
 use crate::widgets::{
     Action, COL_PAD, COL_STRIDE, COL_W, DropTarget, NOTE_H, SPAN_CARD_H, SPAN_GAP,
-    ViewState, card_ui, edge_autoscroll, preset_swatches, span_card_ui, wheel_scrolls_sideways,
+    ViewState, card_ui, edge_autoscroll, paint_card, preset_swatches, span_card_ui, wheel_scrolls_sideways,
 };
 
 impl App {
@@ -60,7 +60,7 @@ impl App {
                 let index = columns.partition_point(|&d| d < date).min(columns.len() - 1);
                 vs.scroll_to = Some((columns[index], align));
             }
-            let spans = self.data.spanning_cards(&columns);
+            let mut spans = self.data.spanning_cards(&columns);
             let drag_span = if vs.dragging.is_some() && vs.drag_group.len() == 1 {
                 self.data.card(vs.drag_group[0]).map_or(1, |c| c.span_days())
             } else {
@@ -75,6 +75,20 @@ impl App {
             let mut col_rects: Vec<(Date, Rect)> = Vec::with_capacity(columns.len());
             // Columns have a fixed height; a day with too many cards scrolls on its own.
             let col_h = (ui.available_height() - 14.0).max(160.0);
+            // Shared lanes must line up across dates. Allow room for pinned notes,
+            // an overflow button and a usable scrolling list even in a short window.
+            let body = col_h - HEADER_H - 2.0 * COL_PAD;
+            let note_space = columns.iter().copied()
+                .filter(|d| vs.note_open == Some(*d) || self.data.days.get(d).is_some_and(|day| !day.note.is_empty()))
+                .filter(|d| spans.iter().any(|s| s.vis_start <= *d && *d <= s.vis_end))
+                .map(|d| note_height(ui, d) + ui.spacing().item_spacing.y)
+                .fold(0.0, f32::max);
+            let room = (body * 0.5).min(body - note_space - MORE_H - ui.spacing().item_spacing.y - MIN_LIST_H);
+            let limit = ((room / ROW_H) as usize).clamp(1, 5);
+            // A hidden bar opened via the overflow menu or search must be editable in place.
+            if let Some(id) = vs.resizing.or_else(|| vs.selection.last().copied()) {
+                reveal_span(&mut spans, id, limit);
+            }
             let out = ScrollArea::horizontal()
                 .id_salt("days_scroll")
                 .auto_shrink([false, false])
@@ -84,24 +98,13 @@ impl App {
                     let grid = ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         for &date in &columns {
-                            let progress = self.data.day_progress(date, vs.today);
-                            let day = self.data.days.entry(date).or_default();
-                            // Reserve spanning-band space only for lanes covering *this* day,
-                            // so days without multi-day cards still start right at the top.
-                            let day_lanes = spans
-                                .iter()
-                                .filter(|s| s.vis_start <= date && date <= s.vis_end)
-                                .map(|s| s.lane + 1)
-                                .max()
-                                .unwrap_or(0);
-                            let span_band_h = day_lanes as f32 * (SPAN_CARD_H + SPAN_GAP);
+                            let band = DayBand::new(&spans, date, limit);
                             let col_rect = day_column(
                                 ui,
                                 date,
-                                day,
-                                progress,
+                                &mut self.data,
                                 col_h,
-                                span_band_h,
+                                &band,
                                 drag_span,
                                 vs,
                                 actions,
@@ -146,7 +149,7 @@ impl App {
                     }
 
                     // Multi-day cards laid out in horizontal lanes across the columns.
-                    for entry in &spans {
+                    for entry in spans.iter().filter(|s| s.lane < limit) {
                         let Some(card) = self.data.card(entry.id) else { continue };
                         let Some((_, left_col)) = col_rects.iter().find(|(d, _)| *d == entry.vis_start)
                         else {
@@ -156,7 +159,7 @@ impl App {
                         else {
                             continue;
                         };
-                        let y = band_top + entry.lane as f32 * (SPAN_CARD_H + SPAN_GAP);
+                        let y = band_top + entry.lane as f32 * ROW_H;
                         let bar_rect = Rect::from_min_max(
                             egui::pos2(left_col.left() + COL_PAD, y),
                             egui::pos2(right_col.right() - COL_PAD, y + SPAN_CARD_H),
@@ -187,21 +190,117 @@ impl App {
 
 /// All headers share a baseline, independent of the today badge or day color.
 const HEADER_H: f32 = 42.0;
+const ROW_H: f32 = SPAN_CARD_H + SPAN_GAP;
+const MORE_H: f32 = 24.0;
+const MIN_LIST_H: f32 = 40.0;
+
+/// The visible rows are obstacles, not one solid block of reserved space.
+#[derive(Default)]
+struct DayBand<'a> {
+    rows: Vec<usize>,
+    hidden: Vec<&'a SpanEntry>,
+}
+
+impl<'a> DayBand<'a> {
+    fn new(spans: &'a [SpanEntry], date: Date, limit: usize) -> Self {
+        let mut band = Self::default();
+        for span in spans.iter().filter(|s| s.vis_start <= date && date <= s.vis_end) {
+            if span.lane < limit {
+                band.rows.push(span.lane);
+            } else {
+                band.hidden.push(span);
+            }
+        }
+        band.rows.sort_unstable();
+        band
+    }
+}
+
+/// Temporarily swap only the overlapping bars out of the last visible row.
+/// Recompute from the original lanes every frame; never reorder stored cards.
+fn reveal_span(spans: &mut [SpanEntry], id: u64, limit: usize) {
+    let Some(&target) = spans.iter().find(|s| s.id == id && s.lane >= limit) else { return };
+    for span in spans {
+        if span.id == id {
+            span.lane = limit - 1;
+        } else if span.lane == limit - 1
+            && span.vis_start <= target.vis_end
+            && target.vis_start <= span.vis_end
+        {
+            span.lane = limit;
+        }
+    }
+}
+
+/// Use the real card renderer to measure the next single, including wrapped
+/// titles, badges and details. Never skip ahead in the user's manual order.
+fn fill_gaps<'a>(
+    ui: &mut Ui,
+    date: Date,
+    rows: &[usize],
+    singles: &mut std::iter::Peekable<impl Iterator<Item = (usize, &'a Card)>>,
+    vs: ViewState<'_>,
+    actions: &mut Vec<Action>,
+) -> Vec<(usize, Rect)> {
+    let top = ui.cursor().top();
+    let mut placed = Vec::new();
+    let mut measured = None;
+    for &row in rows {
+        let bar_top = top + row as f32 * ROW_H;
+        while bar_top > ui.cursor().top() + 1.0 {
+            let Some(&(index, card)) = singles.peek() else { break };
+            let height = measured.get_or_insert_with(|| {
+                let mut probe = ui.new_child(UiBuilder::new().invisible());
+                paint_card(&mut probe, card, COL_W, card.is_overdue(date, vs.today)).height()
+            });
+            if ui.cursor().top() + *height + SPAN_GAP > bar_top + 0.5 {
+                break;
+            }
+            singles.next();
+            measured = None;
+            let rect = card_ui(ui, card, COL_W, Loc::Day(date), vs, actions);
+            placed.push((index, rect));
+        }
+        ui.add_space(bar_top + ROW_H - ui.cursor().top());
+    }
+    placed
+}
+
+fn overflow_menu(button: &egui::Response, hidden: &[&SpanEntry], data: &Data, actions: &mut Vec<Action>) {
+    egui::Popup::menu(button).show(|ui| {
+        ui.set_width(300.0);
+        ui.label(weak("选择跨天任务以查看和编辑").small());
+        ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            for span in hidden {
+                let Some(card) = data.card(span.id) else { continue };
+                let range = format!("{}–{}", dates::month_day(span.start), dates::month_day(span.end));
+                let check = if card.done { "✓ " } else { "" };
+                let label = format!("{check}{}  ·  {range}", card.display_title());
+                let button = ui.add(egui::Button::new(label).truncate());
+                if button.on_hover_text(card.display_title()).clicked() {
+                    actions.push(Action::Edit(card.id));
+                    ui.close();
+                }
+            }
+        });
+    });
+}
 
 #[allow(clippy::too_many_arguments)]
 fn day_column(
     ui: &mut Ui,
     date: Date,
-    day: &mut Day,
-    progress: (usize, usize, bool),
+    data: &mut Data,
     col_h: f32,
-    span_band_h: f32,
+    band: &DayBand<'_>,
     drag_span: u16,
     vs: ViewState<'_>,
     actions: &mut Vec<Action>,
     drop: &mut Option<DropTarget>,
     overflow_zones: &mut Vec<Rect>,
 ) -> Rect {
+    let (done, total, has_overdue) = data.day_progress(date, vs.today);
+    let day = data.days.entry(date).or_default();
     let is_today = date == vs.today;
     let visuals = ui.visuals();
     let day_color = day.color;
@@ -212,9 +311,10 @@ fn day_column(
         None => base,
     };
 
-    let (done, total, has_overdue) = progress;
+    let mut more_button = None;
+    let mut fixed_count = 0;
     let Day { cards, note, .. } = day;
-    let mut single_cards: Vec<(usize, Rect)> = Vec::with_capacity(cards.len());
+    let mut single_cards = Vec::new();
     let mut cards_top = 0.0;
     let mut cards_view = Rect::NOTHING;
 
@@ -286,11 +386,16 @@ fn day_column(
                             });
                         });
 
-                        // Only reserve rows for bars covering this day.
-                        ui.add_space(top + HEADER_H + span_band_h - ui.cursor().top());
+                        ui.add_space(top + HEADER_H - ui.cursor().top());
+                        let mut singles = cards.iter().enumerate().filter(|(_, c)| !c.is_multi_day()).peekable();
+                        single_cards = fill_gaps(ui, date, &band.rows, &mut singles, vs, actions);
+                        fixed_count = single_cards.len();
+                        if !band.hidden.is_empty() {
+                            let label = format!("另有 {} 项跨天任务  ▾", band.hidden.len());
+                            more_button = Some(ui.add_sized([COL_W, MORE_H], egui::Button::new(label)));
+                        }
 
-                        // Single-day cards (the "waterfall"): between the spanning band and
-                        // the note box, scrolling on their own when there are more than fit.
+                        // The remaining single-day cards scroll independently under the last bar.
                         cards_top = ui.cursor().top();
                         let bottom = top + (col_h - 2.0 * COL_PAD);
                         // The note box only exists if there is a note, or the 备注 button opened it.
@@ -309,14 +414,12 @@ fn day_column(
                             .copied();
                         let out = ScrollArea::vertical()
                             .id_salt(("cards_scroll", date))
-                            .max_height((bottom - cards_top - note_space).max(40.0))
+                            .min_scrolled_height(MIN_LIST_H)
+                            .max_height((bottom - cards_top - note_space).max(MIN_LIST_H))
                             .auto_shrink([false, true])
                             .scroll_source(ScrollSource { drag: DragScroll::Never, ..Default::default() })
                             .show(ui, |ui| {
-                                for (raw_idx, card) in cards.iter().enumerate() {
-                                    if card.is_multi_day() {
-                                        continue;
-                                    }
+                                for (raw_idx, card) in singles {
                                     let r = card_ui(ui, card, COL_W, Loc::Day(date), vs, actions);
                                     single_cards.push((raw_idx, r));
                                 }
@@ -349,7 +452,11 @@ fn day_column(
         let band = Rect::from_min_size(col_rect.min, Vec2::new(col_rect.width(), 3.0));
         ui.painter().rect_filled(band, 0, color);
     }
+    let list_len = cards.len();
     let has_note = !note.is_empty();
+    if let Some(button) = more_button {
+        overflow_menu(&button, &band.hidden, data, actions);
+    }
     col_resp.context_menu(|ui| day_menu(ui, date, day_color, has_note, actions));
 
     if let Some((target_date, align)) = vs.scroll_to
@@ -368,22 +475,28 @@ fn day_column(
     if !col_rect.contains(p) || !ui.clip_rect().contains(p) {
         return col_rect;
     }
-    let vis_idx = single_cards.iter().filter(|(_, r)| r.center().y < p.y).count();
-    let index = single_cards.get(vis_idx).map_or(cards.len(), |(raw, _)| *raw);
+    // Offscreen items scrolled behind the bars must not steal an insertion
+    // intended for a single card in a fixed gap.
+    let vis_idx = if p.y < cards_top {
+        single_cards[..fixed_count].partition_point(|(_, r)| r.center().y < p.y)
+    } else {
+        fixed_count + single_cards[fixed_count..].partition_point(|(_, r)| r.center().y < p.y)
+    };
+    let index = single_cards.get(vis_idx).map_or(list_len, |(raw, _)| *raw);
     *drop = Some(DropTarget {
         loc: Loc::Day(date),
         index,
     });
     let painter = ui.painter();
     if drag_span <= 1 {
-        let mut y = if single_cards.is_empty() {
+        let mut y = if let Some((_, next)) = single_cards.get(vis_idx) {
+            next.top() - 3.0
+        } else if vis_idx == fixed_count {
             cards_top + 2.0
-        } else if vis_idx == 0 {
-            single_cards[0].1.top() - 3.0
         } else {
             single_cards[vis_idx - 1].1.bottom() + 3.0
         };
-        if cards_view.height() > 4.0 {
+        if vis_idx >= fixed_count && cards_view.height() > 4.0 {
             // Neighbouring cards may be scrolled out of view: keep the line inside it.
             y = y.clamp(cards_view.top() + 1.0, cards_view.bottom() - 1.0);
         }

@@ -442,6 +442,7 @@ impl App {
         let card_rects = std::cell::RefCell::new(Vec::new());
         let vs = ViewState {
             today,
+            weekend_work: self.data.settings.weekend_work(),
             dragging: self.dragging,
             resizing: self.resizing.map(|r| r.id),
             copy_drag: self.dragging.is_some() && ctrl,
@@ -664,6 +665,7 @@ impl App {
                 }
                 Action::NewIn(loc) => {
                     let id = self.new_card(loc, String::new());
+                    self.scroll_to_card = Some(id);
                     self.open_editor(id, true);
                     self.changed(EditKind::Discrete);
                 }
@@ -844,23 +846,22 @@ impl App {
         }
 
         if released || !down {
-            let final_info = self
-                .data
-                .card(rs.id)
-                .map(|c| (c.span_days(), c.display_title().to_owned(), c.end_date(rs.start)));
-            if let Some((span, title, end)) = final_info
-                && span != rs.orig_span
+            if let Some(card) = self.data.card(rs.id)
+                && card.span_days() != rs.orig_span
             {
-                self.changed(EditKind::Discrete);
-                if span == 1 {
+                let title = card.display_title();
+                if !card.is_multi_day() {
                     self.set_status(format!("已将「{title}」调整为单日任务，Ctrl+Z 可撤销"));
                 } else {
+                    let end = card.end_date(rs.start);
+                    let duration = card.duration_text(rs.start, vs.weekend_work);
                     self.set_status(format!(
-                        "已将「{title}」调整为 {}–{}（{span}天），Ctrl+Z 可撤销",
+                        "已将「{title}」调整为 {}–{}（{duration}），Ctrl+Z 可撤销",
                         dates::month_day(rs.start),
                         dates::month_day(end),
                     ));
                 }
+                self.changed(EditKind::Discrete);
             }
             self.resizing = None;
             return;
@@ -874,9 +875,10 @@ impl App {
                 format!("{} · 1天", dates::month_day(rs.start))
             } else {
                 format!(
-                    "{} – {} · {span}天",
+                    "{} – {} · {}",
                     dates::month_day(rs.start),
-                    dates::month_day(end)
+                    dates::month_day(end),
+                    card.duration_text(rs.start, vs.weekend_work)
                 )
             };
             egui::Area::new(Id::unique("resize_tip"))

@@ -133,6 +133,34 @@ impl ColorRules {
 
 // ----- cards, days, data ---------------------------------------------------------
 
+/// Which weekend days count toward a multi-day task. Independent of column visibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeekendWork {
+    Off,
+    Saturday,
+    Both,
+}
+
+impl WeekendWork {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "周末休息",
+            Self::Saturday => "周六工作",
+            Self::Both => "周末工作",
+        }
+    }
+
+    fn counts(self, date: Date) -> bool {
+        use jiff::civil::Weekday;
+        match date.weekday() {
+            Weekday::Saturday => self != Self::Off,
+            Weekday::Sunday => self == Self::Both,
+            _ => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub id: u64,
@@ -149,6 +177,9 @@ pub struct Card {
     /// How many days this card spans (`1` = single day, the default).
     #[serde(default = "default_span", skip_serializing_if = "is_single_day")]
     pub span: u16,
+    /// None inherits the current global setting, including for old schedules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekend_work: Option<WeekendWork>,
 }
 
 pub const PRIORITIES: std::ops::RangeInclusive<u8> = 1..=5;
@@ -181,6 +212,27 @@ impl Card {
 
     pub fn is_multi_day(&self) -> bool {
         self.span_days() > 1
+    }
+
+    /// Calendar bounds are fixed. Single-day appointments always count, even on weekends.
+    pub fn counted_days(&self, start: Date, default: WeekendWork) -> u16 {
+        let span = self.span_days();
+        let policy = self.weekend_work.unwrap_or(default);
+        if span == 1 || policy == WeekendWork::Both {
+            return span;
+        }
+        (0..span)
+            .filter(|&i| policy.counts(start.saturating_add(dates::days(i64::from(i)))))
+            .count() as u16
+    }
+
+    pub fn duration_text(&self, start: Date, default: WeekendWork) -> String {
+        let count = self.counted_days(start, default);
+        if count == self.span_days() {
+            format!("{count}天")
+        } else {
+            format!("计入{count}天 / 跨{}天", self.span_days())
+        }
     }
 
     /// Last date covered by this card when it starts on `start`.
@@ -231,8 +283,15 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<Date>,
     pub show_weekends: bool,
+    pub weekends_off: bool,
     pub pool_collapsed: bool,
     pub colors: ColorRules,
+}
+
+impl Settings {
+    pub fn weekend_work(&self) -> WeekendWork {
+        if self.weekends_off { WeekendWork::Off } else { WeekendWork::Both }
+    }
 }
 
 impl Default for Settings {
@@ -241,6 +300,7 @@ impl Default for Settings {
             num_days: 14,
             start: None,
             show_weekends: true,
+            weekends_off: false,
             pool_collapsed: false,
             colors: ColorRules::default(),
         }
@@ -372,6 +432,7 @@ impl Data {
             done: false,
             priority: None,
             span: 1,
+            weekend_work: None,
         });
         id
     }
@@ -530,9 +591,12 @@ impl Data {
     /// earlier and covering `date`): `(done, total, has_overdue)`.
     pub fn day_progress(&self, date: Date, today: Date) -> (usize, usize, bool) {
         let (mut done, mut total, mut has_overdue) = (0, 0, false);
+        let default = self.settings.weekend_work();
         for (&start, day) in self.days.range(..=date) {
             for card in &day.cards {
-                if card.covers(start, date) {
+                if card.covers(start, date)
+                    && (!card.is_multi_day() || card.weekend_work.unwrap_or(default).counts(date))
+                {
                     total += 1;
                     done += usize::from(card.done);
                     has_overdue |= card.is_overdue(start, today);
@@ -758,6 +822,7 @@ mod tests {
             done: false,
             priority: None,
             span: 1,
+            weekend_work: None,
         })
         .unwrap();
         assert!(json.contains(r##""color":"#f0be14""##), "{json}");
@@ -995,5 +1060,63 @@ mod tests {
         d.normalize();
         assert_eq!(d.card(ongoing).unwrap().span, 1);
         assert_eq!(d.card(overlap).unwrap().span, MAX_SPAN);
+    }
+
+    #[test]
+    fn workday_counts_preserve_bounds_and_single_day_weekend_plans() {
+        let mut d = Data::default();
+        let fri = date("2026-12-25");
+        let sat = date("2026-12-26");
+        let sun = date("2026-12-27");
+        let mon = date("2026-12-28");
+        let id = d.add_card(Loc::Day(fri), "评审".into());
+        d.card_mut(id).unwrap().span = 4;
+        let single = d.add_card(Loc::Day(sat), "聚餐".into());
+        d.card_mut(single).unwrap().done = true;
+        assert_eq!(d.card(id).unwrap().counted_days(fri, d.settings.weekend_work()), 4);
+        d.settings.weekends_off = true;
+        for show in [true, false] {
+            d.settings.show_weekends = show;
+            for (policy, count, saturday, sunday) in [
+                (None, 2, 1, 0),
+                (Some(WeekendWork::Off), 2, 1, 0),
+                (Some(WeekendWork::Saturday), 3, 2, 0),
+                (Some(WeekendWork::Both), 4, 2, 1),
+            ] {
+                d.card_mut(id).unwrap().weekend_work = policy;
+                let card = d.card(id).unwrap();
+                assert_eq!(card.counted_days(fri, d.settings.weekend_work()), count);
+                assert_eq!(card.end_date(fri), mon);
+                assert!(!card.is_overdue(fri, mon));
+                assert_eq!(d.day_progress(sat, fri), (1, saturday, false));
+                assert_eq!(d.day_progress(sun, fri), (0, sunday, false));
+                assert_eq!(d.day_progress(mon, fri), (0, 1, false));
+            }
+        }
+        let card = d.card_mut(id).unwrap();
+        card.weekend_work = None;
+        card.span = 2;
+        assert_eq!(card.counted_days(sat, WeekendWork::Off), 0);
+        card.span = 14;
+        assert_eq!(card.counted_days(fri, WeekendWork::Off), 10);
+        assert_eq!(card.counted_days(fri, WeekendWork::Saturday), 12);
+    }
+
+    #[test]
+    fn weekend_override_roundtrips_and_survives_moves_and_copies() {
+        let mut d: Data = serde_json::from_str(r#"{"settings":{"show_weekends":false},"pool":[{"id":1,"title":"旧数据","span":4}]}"#).unwrap();
+        d.normalize();
+        assert!(!d.settings.weekends_off);
+        assert_eq!(d.card(1).unwrap().weekend_work, None);
+        d.settings.weekends_off = true;
+        d.card_mut(1).unwrap().weekend_work = Some(WeekendWork::Saturday);
+        let fri = date("2026-12-25");
+        d.move_cards(&[1], Loc::Day(fri), 0);
+        let id = d.copy_card(1, Loc::Day(fri), 1).unwrap();
+        let saved: Data = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+        assert_eq!(saved, d);
+        assert_eq!(saved.card(id).unwrap().weekend_work, Some(WeekendWork::Saturday));
+        let report = crate::export::markdown(&saved, fri, date("2026-12-28"));
+        assert_eq!(report.matches("计入3天 / 跨4天").count(), 2);
     }
 }

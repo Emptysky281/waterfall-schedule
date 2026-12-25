@@ -37,6 +37,7 @@ pub const NOTE_H: f32 = 70.0;
 #[derive(Clone, Copy)]
 pub struct ViewState<'a> {
     pub today: Date,
+    pub weekend_work: crate::model::WeekendWork,
     pub dragging: Option<u64>,
     /// Card whose right edge is being dragged to change its day span.
     pub resizing: Option<u64>,
@@ -556,7 +557,7 @@ pub fn span_card_ui(
                     let ink = if card.done { visuals.weak_text_color() } else { visuals.text_color() };
                     badge(
                         ui,
-                        &format!("{} 天", card.span_days()),
+                        &format!("{} 天", card.counted_days(start, vs.weekend_work)),
                         Vec2::new(38.0, 20.0),
                         mix(fill, ink, 0.10),
                         mix(fill, ink, 0.85),
@@ -621,10 +622,11 @@ pub fn span_card_ui(
         } else {
             resp = resp.on_hover_cursor(CursorIcon::Grab);
             let mut tip = format!(
-                "{}–{} · {}天",
+                "{}–{} · {} · {}",
                 dates::month_day(start),
                 dates::month_day(card.end_date(start)),
-                card.span_days()
+                card.duration_text(start, vs.weekend_work),
+                card.weekend_work.unwrap_or(vs.weekend_work).label()
             );
             if overdue {
                 tip.push_str("（逾期未完成）");

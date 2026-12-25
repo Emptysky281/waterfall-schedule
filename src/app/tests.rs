@@ -1853,3 +1853,136 @@ fn weekday_week_buttons_move_five_columns() {
     steps(&mut h, 12);
     assert!(h.state().days_scroll_x < 5.0);
 }
+
+// ----- dense calendars and weekend accounting ---------------------------------
+
+#[test]
+fn single_cards_fill_cross_day_gaps_without_overlapping_or_changing_order() {
+    // Two bars end on Tuesday. The third starts on Tuesday in row 3 and
+    // continues into Wednesday, leaving a two-row hole above it.
+    let mut h = harness_with(|d| {
+        for title in ["前一项", "前二项"] {
+            let id = d.add_card(Loc::Day(date("2026-11-30")), title.into());
+            d.card_mut(id).unwrap().span = 2;
+        }
+        let id = d.add_card(Loc::Day(date("2026-12-01")), "续到周三".into());
+        d.card_mut(id).unwrap().span = 2;
+        d.card_mut(3).unwrap().detail = "先确认议程".into();
+        d.card_mut(4).unwrap().detail = "带水杯".into();
+    });
+    let rect = |h: &Harness<'_, App>, id| h.state().card_rects.iter().find(|(i, _)| *i == id).unwrap().1;
+    assert!(rect(&h, 3).bottom() < rect(&h, 7).top());
+    assert!(rect(&h, 4).top() > rect(&h, 7).bottom());
+    assert_eq!(h.query_all_by_label("周会").count(), 1);
+    let from = rect(&h, 4).center();
+    let to = rect(&h, 3).center_top() + Vec2::new(0.0, 3.0);
+    drag_and_drop(&mut h, from, to);
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![4, 3]);
+    assert!(rect(&h, 4).bottom() < rect(&h, 7).top());
+    assert!(rect(&h, 3).top() > rect(&h, 7).bottom());
+    ctrl(&mut h, Key::Z);
+    assert_eq!(ids_on(&h, "2026-12-02"), vec![3, 4]);
+}
+
+#[test]
+fn dense_spans_leave_space_and_overflow_items_open_in_the_editor() {
+    let mut h = harness_with(|d| {
+        for i in 0..20 {
+            let id = d.add_card(Loc::Day(date("2026-12-02")), format!("并行项目{i}"));
+            d.card_mut(id).unwrap().span = 2;
+        }
+        d.days.get_mut(&date("2026-12-02")).unwrap().note = "留出备注".into();
+    });
+    let col = h.state().day_col_rects[2].1;
+    let first = h.get_by_label("周会").rect();
+    let note = h.query_all_by_value("留出备注").next().unwrap().rect();
+    assert!(col.contains_rect(first) && first.bottom() < note.top());
+    assert!(col.contains_rect(note));
+    assert!(!h.state().card_rects.iter().any(|(id, _)| *id == 24));
+    let more = h.query_all_by_label_contains("项跨天任务").find(|n| col.contains(n.rect().center())).unwrap().rect();
+    click_at(&mut h, more.center());
+    steps(&mut h, 4);
+    h.get_by_label_contains("并行项目6  ·").click();
+    steps(&mut h, 3);
+    assert_eq!(h.state().editing, Some(11));
+    assert!(h.state().card_rects.iter().any(|(id, _)| *id == 11));
+    assert_eq!(h.state().data.day_progress(date("2026-12-02"), date("2026-12-02")).1, 22);
+}
+
+#[test]
+fn weekend_count_switch_and_card_override_are_independent_of_visibility() {
+    use crate::model::WeekendWork;
+    let mut h = harness_with(|d| {
+        let id = d.add_card(Loc::Day(date("2026-12-04")), "跨周评审".into());
+        d.card_mut(id).unwrap().span = 4;
+    });
+    assert!(badge(&h, "4 天").is_some());
+    h.get_by_label("设置").click();
+    steps(&mut h, 3);
+    h.get_by_label("周末不工作").click();
+    steps(&mut h, 3);
+    assert!(h.state().data.settings.weekends_off);
+    assert!(h.state().data.settings.show_weekends);
+    assert!(badge(&h, "2 天").is_some());
+    h.state_mut().settings_open = false;
+    steps(&mut h, 2);
+    open_card(&mut h, "跨周评审");
+    for (label, choice, days) in [
+        ("周六工作", Some(WeekendWork::Saturday), 3),
+        ("周末工作", Some(WeekendWork::Both), 4),
+        ("周末休息", Some(WeekendWork::Off), 2),
+        ("跟随全局", None, 2),
+    ] {
+        h.get_by_label(label).click();
+        steps(&mut h, 2);
+        let card = h.state().data.card(5).unwrap();
+        assert_eq!(card.weekend_work, choice);
+        assert_eq!(card.span_days(), 4);
+        assert!(badge(&h, &format!("{days} 天")).is_some());
+    }
+    let away = elsewhere(&h);
+    click_at(&mut h, away);
+    ctrl(&mut h, Key::Z);
+    assert_eq!(h.state().data.card(5).unwrap().weekend_work, Some(WeekendWork::Off));
+    assert!(h.state().data.settings.weekends_off);
+}
+
+#[test]
+fn a_new_single_uses_the_hole_until_its_title_outgrows_it() {
+    let mut h = harness_with(|d| {
+        for start in ["2026-12-01", "2026-12-02"] {
+            let id = d.add_card(Loc::Day(date(start)), start.into());
+            d.card_mut(id).unwrap().span = 2;
+        }
+    });
+    let plus = plus_button(&h, "12月3日");
+    click_at(&mut h, plus.center());
+    let id = h.state().editing.unwrap();
+    let rect = |h: &Harness<'_, App>, id| h.state().card_rects.iter().find(|(i, _)| *i == id).unwrap().1;
+    assert!(rect(&h, id).bottom() < rect(&h, 6).top());
+    h.event(Event::Text("这个标题很长很长，应该换行并且自动挪到跨天任务条下面，不能和任务条重叠".into()));
+    steps(&mut h, 4);
+    assert!(rect(&h, id).top() > rect(&h, 6).bottom());
+    assert_eq!(h.state().editing, Some(id));
+}
+
+#[test]
+fn short_window_keeps_the_note_and_single_day_list_usable() {
+    let mut h = harness_with(|d| {
+        d.settings.pool_collapsed = true;
+        for i in 0..18 {
+            let id = d.add_card(Loc::Day(date("2026-12-02")), format!("重叠任务{i}"));
+            d.card_mut(id).unwrap().span = 3;
+        }
+        d.days.get_mut(&date("2026-12-02")).unwrap().note = "第一条\n第二条\n第三条\n第四条".into();
+    });
+    h.set_size(Vec2::new(1396.0, 480.0));
+    steps(&mut h, 8);
+    let note = h.query_all_by_role(Role::MultilineTextInput).next().unwrap().rect();
+    let single = h.get_by_label("周会").rect();
+    assert!(single.bottom() < note.top());
+    let pool = h.get_by_label("▲ 展开卡片栏").rect();
+    assert!(note.bottom() < pool.top(), "{note:?} {pool:?} single: {single:?} col: {:?}, zones: {:?}", h.state().day_col_rects[2], h.state().overflow_zones);
+    let n = h.state().card_rects.iter().filter(|(id, _)| *id >= 5).count();
+    assert!((1..=3).contains(&n));
+}

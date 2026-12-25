@@ -86,10 +86,10 @@ impl App {
                         Loc::Day(d) => {
                             if card.is_multi_day() {
                                 format!(
-                                    "{}–{}（{}天）",
+                                    "{}–{}（{}）",
                                     dates::month_day(d),
                                     dates::month_day(card.end_date(d)),
-                                    card.span_days()
+                                    card.duration_text(d, self.data.settings.weekend_work())
                                 )
                             } else {
                                 dates::month_day_weekday(d)

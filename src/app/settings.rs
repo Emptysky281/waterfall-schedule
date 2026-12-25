@@ -26,6 +26,13 @@ impl App {
                     ui.label(weak("仅控制周六、周日的显示，不影响日程数据").small());
                 });
 
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut self.data.settings.weekends_off, "周末不工作").changed() {
+                        self.mark_dirty();
+                    }
+                    ui.label(weak("跨天任务默认不统计周六、周日，可在卡片中单独设置").small());
+                });
+
                 ui.separator();
                 ui.strong("开机自启");
                 self.autostart_section(ui);

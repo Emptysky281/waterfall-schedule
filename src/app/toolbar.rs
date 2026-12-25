@@ -115,7 +115,7 @@ impl App {
                 ui.menu_button("导出", |ui| self.export_menu(ui, today));
                 if ui
                     .add(Button::new("设置").selected(self.settings_open))
-                    .on_hover_text("显示周末、开机自启、新卡片的默认颜色")
+                    .on_hover_text("周末显示与统计、开机自启、新卡片的默认颜色")
                     .clicked()
                 {
                     self.settings_open = !self.settings_open;
