@@ -1,177 +1,185 @@
-# 瀑布日程
+<h1 align="center">瀑布日程</h1>
 
-一个轻量的「瀑布式」日程卡片工具：日期横向排开，每天的安排像瀑布一样往下排；下方的卡片栏存放还没定日子的事情，写好后拖到某一天就完成了安排。
+<p align="center">
+  把待办写成卡片，拖到哪一天，就安排在哪一天。
+</p>
 
-用 Rust + [egui](https://github.com/emilk/egui) 写的原生桌面程序，单个 exe（约 10 MB），不需要安装、不联网，数据就是 exe 旁边的一个 JSON 文件。
+<p align="center">
+  <a href="https://github.com/Emptysky281/waterfall-schedule/releases/latest"><img alt="最新正式版" src="https://img.shields.io/github/v/release/Emptysky281/waterfall-schedule?label=Release&amp;color=2563eb"></a>
+  <a href="https://github.com/Emptysky281/waterfall-schedule/releases/latest"><img alt="累计下载量" src="https://img.shields.io/github/downloads/Emptysky281/waterfall-schedule/total?label=%E7%B4%AF%E8%AE%A1%E4%B8%8B%E8%BD%BD&amp;color=3b82f6"></a>
+  <img alt="Windows 10 / 11 x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011%20%C2%B7%20x64-475569">
+  <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/License-MIT-15803d"></a>
+</p>
 
-![瀑布日程截图](docs/screenshot.png)
+<p align="center">
+  <a href="https://github.com/Emptysky281/waterfall-schedule/releases/latest"><strong>下载 Windows 版</strong></a> ·
+  <a href="#quick-start">快速上手</a> ·
+  <a href="#multi-day">跨天任务与周末</a> ·
+  <a href="#shortcuts">操作速查</a> ·
+  <a href="#backups">数据与备份</a> ·
+  <a href="#build">从源码构建</a>
+</p>
 
-<sub>截图为演示数据。</sub>
+瀑布日程是一款离线使用的 Windows 桌面日程工具。日期从左到右排开，每天的卡片从上往下排列。还没定时间的事先放在底部卡片栏，等计划确定了再拖进日历。
 
-## 功能
+**免安装，无需账号**。程序只有一个约 10 MB 的 EXE，日程保存在同一文件夹的 JSON 文件中。
 
-### 卡片和日期
+![瀑布日程主界面：上方按日期排列单日和跨天任务，下方是尚未安排的卡片](docs/screenshot.png)
 
-- **拖拽安排**：卡片栏 → 日期就是分配；日期之间拖动是改期；同一天里上下拖动调整顺序；拖回卡片栏就是取消安排。拖动时会显示插入位置，按 `Esc` 取消
-- **显示周末**：在「设置 → 日历视图」中取消勾选后，周五和下周一相邻。显示范围和任务跨度仍按自然日计算，周末的卡片和备注会保留，搜索和导出仍包含周末。点开周末搜索结果会临时显示对应日期，清空搜索后再次隐藏。
-- **跨天任务**：按住日期卡片的右边框向右拉，或在编辑窗口调整「跨度」。卡片右侧显示计入统计的天数，悬停可查看起止日期。任务在最后一天结束后才算逾期。
-- **自动补空**：跨天任务会分层排列，单日卡片按原有顺序填入能完整容纳它们的空位。跨天任务过多时，点击「另有 N 项跨天任务」即可查看、编辑折叠的任务。
-- **周末不工作**：在「设置 → 日历视图」勾选后，跨天任务的天数和每日进度默认不计周六、周日。这与「显示周末」相互独立，不改变起止日期、逾期时间或周末的单日安排。
-- **单卡周末规则**：双击卡片可选「跟随全局」「周末休息」「周六工作」「周末工作」。例如从周五到下周一，跨度始终是 4 天；周末休息计 2 天，周六工作计 3 天，周末都工作计 4 天。
-- **多选**：`Ctrl` + 单击，或在空白处拖出选框；拖动、右键菜单、`Ctrl+C`、`Del` 对选中的卡片一起生效
-- **Ctrl + 拖动 = 复制**：例会、健身这类重复的事，拖一下就复制一张到新的日期
-- **跨周拖动**：拖着卡片在「上一周 / 下一周」按钮上停留一下，会自动翻页
-- **右键卡片**：标记完成、复制、移到今天 / 明天 / 推迟一周 / 任意日期、移回卡片栏、删除
-- **每日备注**：标题行的「备注」按钮随时添加，没写备注的日子不占地方
-- **一天的卡片太多时**：这一列单独上下滚动，标题和备注固定不动；拖着卡片停在列的上下边缘会自动滚动
-- **完成进度**：每天的标题行显示「已完成 / 总数」
-- **优先级**：卡片右上角显示 P1–P5（P1 最高，红 → 灰），在编辑窗口里设置；移动、复制、拖回卡片栏都会保留
+<sub>文中截图均使用演示数据。</sub>
 
-### 颜色
+<a name="quick-start"></a>
 
-- 每张卡片可以单独改色：10 个预设色，或用取色器选任意颜色
-- **新卡片按位置自动上色**，规则可在「设置」里修改：
+## 快速上手
 
-  | 新建在 | 默认颜色 |
-  |---|---|
-  | 今天 | 黄 |
-  | 明天 | 棕 |
-  | 后天及以后 | 蓝 |
-  | 过去的日期 | 灰 |
-  | 卡片栏 | 紫 |
+1. 打开 [最新正式版](https://github.com/Emptysky281/waterfall-schedule/releases/latest)，在 **Assets** 中下载 `waterfall-schedule-*-windows-x64.zip`。不要选 `Source code`，那是源码包。
+2. 解压到固定且可写的文件夹，例如 `D:\Tools\瀑布日程`，双击 `waterfall_schedule.exe`。程序未签名，首次启动时 Windows 可能提示安全警告。
+3. 在底部卡片栏输入标题，按 `Enter` 新建卡片。拖到某一天即可安排；如果日期已经确定，直接点当天标题旁的 `+`。
+4. 双击卡片补充详情，右键标记完成。计划有变？拖到另一列改期，或拖回卡片栏保留待办。
 
-  颜色只在新建时决定，之后拖动、移动、复制都不会改变卡片颜色。
-- **整列上色**：右键某一天的空白处或标题，可以给这一天设置颜色（淡底色和顶部色带）
+**从旧版升级**：关闭程序，备份 `schedule_data.json`，然后只替换原目录中的 `waterfall_schedule.exe`。这样可以沿用现有日程、备份和窗口布局。
 
-### 提醒和查找
+> 本文对应 `main` 分支。自动补空、跨天任务折叠和周末工作规则从 `v0.1.4` 开始支持。若下载的是 `v0.1.3`，可以隐藏周末，但不能单独设置周末工作规则。
 
-- **逾期提醒**：今天之前没完成的卡片显示红框，工具栏出现「逾期 N 张 → 移到今天」，一键挪到今天
-- **全局搜索**（`Ctrl+F`）：搜卡片标题、详情、备注，也能搜日期（`12月3日`、`周三`、`2026-12-03`）；点结果直接跳到那一天并打开
+## 日常安排
 
-### 不用操心的部分
+| 想做什么 | 怎么操作 |
+| --- | --- |
+| 浏览一段时间 | 在顶部选起始日期和显示天数（1–62 天）。点「今天」回到当前日期，或按周翻页。 |
+| 区分轻重缓急 | 双击卡片设置 `P1`–`P5`，`P1` 最高。颜色可选 10 种预设色，也可以自定义。 |
+| 标记特殊日期 | 右键日期标题或列内空白处，给当天加底色和顶部色带。点「备注」写下当天的提醒。 |
+| 一起调整多件事 | 在空白处拖出选框，或按住 `Ctrl` 逐张点选，再一起拖动、复制、标记完成或删除。 |
+| 处理逾期任务 | 未完成且已过结束日期的卡片会显示红框。点「逾期 N 张 → 移到今天」可批量改期，误操作可撤销。 |
+| 找回一条安排 | 按 `Ctrl+F` 搜标题、详情、备注或日期，例如 `12月3日`、`周三`、`2026-12-03`。点击结果直接打开。 |
+| 写周报 | 在「导出」中复制本周或当前日期范围的 Markdown，也可以把当前范围保存为 `.md`。导出保留完成状态、优先级和跨天信息。 |
 
-- **自动保存**：改动后 0.8 秒自动保存，切走窗口和关闭时也会保存；写文件先写临时文件再替换，中途断电不会写坏
-- **撤销 / 重做**：`Ctrl+Z` / `Ctrl+Y`，最多 100 步；连续打字算一步
-- **每日备份**：每天第一次保存前自动备份一份，保留最近 30 天
-- **导出 Markdown**：本周或当前显示的日期，复制到剪贴板或存成 `.md`（带完成状态和 `[P1]` 优先级），可以直接贴进周报
-- **开机自启**：在「设置」里勾选（写当前用户的启动项，不需要管理员权限）
-- **防多开**：同一份数据只能开一个窗口，再次打开会切到已开的那个，避免两个窗口互相覆盖数据
-- **记住布局**：窗口大小、位置、卡片栏高度和收起状态
+新卡片按创建位置自动上色：今天黄色、明天棕色、后天及以后蓝色、过去灰色、卡片栏紫色。可在「设置」里修改默认颜色。已有卡片在改期或复制时保留原色。
+
+<a name="multi-day"></a>
+
+## 跨天任务与周末
+
+拖动卡片的**右边缘**，可以拉长或缩短任务。也可以双击卡片，直接填写「跨度」（1–62 个自然日）。卡片右侧显示计入统计的天数，悬停可查看起止日期。
+
+![跨天排布示例：单日任务填入空位，密集日期下方显示“另有 3 项跨天任务”](docs/multi-day.png)
+
+图中的「文档修订」从周四到下周一，跨了 **5 个自然日**。如果周末休息，计入统计的只有周四、周五和周一，所以卡片显示 **3 天**。周五的「提交周报」可以放在它上方，不必排到所有跨天任务之后。
+
+- **排布**：跨天任务重叠时自动分层。单日卡片按原有顺序填入放得下的空位；空间不足时，点击「另有 N 项跨天任务」查看和编辑折叠的任务。
+- **显示**：在「设置 → 日历视图」取消勾选「显示周末」，周五和下周一会直接相邻。隐藏的日期仍可搜索和导出，点开搜索结果会临时显示对应日期。
+- **统计**：勾选「周末不工作」后，跨天任务默认跳过周六、周日，不计入这两天的完成进度。这不会改变起止日期、逾期时间，也不影响专门安排在周末的单日任务。
+
+双击卡片可为某一项任务单独指定规则。仍以**周四到下周一**为例：
+
+| 卡片的周末规则 | 计入统计的日期 | 天数 |
+| --- | --- | ---: |
+| 跟随全局（默认） | 取决于「周末不工作」是否勾选 | 3 或 5 |
+| 周末休息 | 周四、周五、周一 | 3 |
+| 周六工作 | 周四、周五、周六、周一 | 4 |
+| 周末工作 | 周四到周一，每天都算 | 5 |
+
+<a name="shortcuts"></a>
 
 ## 操作速查
 
 | 操作 | 效果 |
-|---|---|
-| 拖动卡片 | 移动 / 改期 / 排序 |
-| 拖动卡片右边框 | 拉长 / 缩短跨天任务的覆盖天数（`Esc` 取消） |
-| `Ctrl` + 拖动卡片 | 复制一张 |
-| 拖到「上一周 / 下一周」停留 | 翻页 |
-| 单击卡片 | 选中（蓝色高亮框）；点空白处或按 `Esc` 取消选中 |
-| 双击卡片 | 打开编辑窗口（点别处自动关闭） |
-| `Ctrl` + 单击卡片 | 加入 / 移出多选 |
-| 在空白处按住左键拖动 | 框选多张卡片（按住 `Ctrl` 框选是追加） |
-| 选中后按 `Ctrl+C` | 在旁边各复制一张（同一天或卡片栏），可连续按 |
-| 选中后按 `Del` | 删除选中的卡片（`Ctrl+Z` 可撤销） |
-| 拖动选中的卡片 / 右键菜单 | 对所有选中的卡片一起生效（移动、复制、改期、标记完成、删除） |
-| 右键卡片 | 卡片菜单 |
-| 右键日期列 | 日期颜色、新建卡片、备注 |
-| 日期标题行的 `+` | 在这一天新建卡片 |
-| 鼠标滚轮 | 在「卡片多到放不下」的那一天的卡片上：上下滚动这一天；其他位置（包括日期标题行）：左右滑动日期 |
-| `Shift` + 滚轮 | 始终左右滑动日期 |
-| `Ctrl+F` | 全局搜索，回车打开第一条结果 |
-| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
-| `Esc` | 取消拖动、关闭编辑窗口、清空搜索 |
+| --- | --- |
+| 单击 / 双击卡片 | 选中 / 打开编辑窗口 |
+| 拖动卡片 | 安排日期、改期或调整同一天内的顺序 |
+| 拖动卡片右边缘 | 调整跨天跨度，拉回第一天恢复单日任务 |
+| 拖到「上一周」或「下一周」上方停留 | 拖动过程中自动翻周 |
+| `Ctrl` + 单击 / `Ctrl` + 框选 | 切换某张卡片的选中状态 / 追加选择 |
+| `Ctrl` + 拖动 | 在目标位置创建一张**未完成**的副本，适合重复安排 |
+| `Ctrl+C` | 在原卡片旁复制，**保留完成状态**；可以连续复制 |
+| `Del` | 删除选中的卡片 |
+| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做，保留最近 100 步，连续输入会合并 |
+| 滚轮 / `Shift` + 滚轮 | 默认横向浏览日期；鼠标停在较长的卡片列表上时，上下滚动该列。按住 `Shift` 始终横向浏览 |
+| `Ctrl+F` → `Enter` | 搜索并打开第一条结果 |
+| `Esc` | 视当前操作取消拖动、关闭编辑、清空搜索或取消选中 |
 
-## 下载
+<a name="backups"></a>
 
-到 [Releases](https://github.com/Emptysky281/waterfall-schedule/releases/latest) 下载 `waterfall-schedule-*-windows-x64.zip`，解压后运行 `waterfall_schedule.exe`，不需要安装。
+## 数据与备份
 
-- 建议解压到一个固定的文件夹（例如 `D:\Tools\瀑布日程\`）：日程数据和备份都保存在 exe 旁边
-- 程序没有数字签名，第一次运行时 Windows 可能提示「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」
+通过 **导出 → 打开数据文件夹** 可以找到当前使用的文件。日程跟着 EXE 所在的目录走；再次打开同一目录下的程序会切回已有窗口。
 
-## 从源码构建
+| 文件或目录 | 用途 |
+| --- | --- |
+| `schedule_data.json` | 卡片、每日备注、日期颜色和日历设置，使用明文 JSON 保存 |
+| `window_state.ron` | 窗口位置、大小和面板布局 |
+| `backup/` | 每天首次保存前备份已有数据文件，保留最近 30 份 |
+| `export/` | 手动导出的 Markdown 文件 |
 
-需要 [Rust](https://rustup.rs/) 1.88 或更新版本。
+修改后约 0.8 秒自动保存，窗口失去焦点或关闭时也会尝试保存。程序先写临时文件，再替换原文件。遇到无法解析的 JSON，会尝试将原文件保留为 `schedule_data.broken-*.json`。
 
-```bash
-git clone https://github.com/Emptysky281/waterfall-schedule.git
-cd waterfall-schedule
-cargo build --release
-```
+<details>
+<summary><strong>换电脑、升级后看不到日程，或需要恢复备份？</strong></summary>
 
-生成的程序在 `target/release/waterfall_schedule.exe`。
+- **升级后日程为空**：先检查打开的是不是新目录里的 EXE。关闭程序，回到原目录，只替换 EXE 后重新启动。
+- **换电脑**：关闭程序，把整个文件夹复制到新电脑。若需要开机自启，在新电脑的「设置」中重新勾选「开机自动启动」。
+- **恢复备份**：关闭程序，把当前 `schedule_data.json` 另存一份。从 `backup/` 中挑选所需日期的备份，**复制**到 EXE 旁并命名为 `schedule_data.json`，再启动程序核对内容。
 
-> **建议把 exe 复制到一个固定目录再使用**（例如 `D:\Tools\瀑布日程\`）。数据保存在 exe 旁边：直接从 `target/release` 运行的话，`cargo clean` 会把数据一起删掉，程序运行时 exe 被占用也没法重新编译。
+</details>
 
-## 数据
-
-所有文件都在 exe 所在的目录：
-
-| 文件 | 内容 |
-|---|---|
-| `schedule_data.json` | 全部卡片、备注、设置 |
-| `backup/` | 每日自动备份，保留 30 天 |
-| `export/` | 导出的 Markdown |
-| `window_state.ron` | 窗口大小、位置等布局 |
-
-数据是普通的 JSON，可以直接打开查看。如果文件损坏无法读取，程序会先把它另存为 `schedule_data.broken-*.json`，不会直接覆盖。
+<details>
+<summary>查看数据格式示例</summary>
 
 ```json
 {
+  "next_id": 2,
+  "settings": { "show_weekends": false, "weekends_off": true },
   "pool": [
-    { "id": 1, "title": "买生日礼物", "detail": "预算 300 以内", "color": "#e91e63", "done": false, "priority": 2 }
+    { "id": 1, "title": "买生日礼物", "color": "#e91e63", "priority": 2 }
   ],
   "days": {
-    "2026-12-04": {
-      "cards": [ { "id": 2, "title": "部门团建", "detail": "18:30 火锅", "color": "#4285f4", "done": false } ],
-      "note": "带相机",
-      "color": "#e91e63"
+    "2026-12-24": {
+      "cards": [
+        { "id": 2, "title": "文档修订", "span": 5, "weekend_work": "off" }
+      ],
+      "note": "确认初稿"
     }
   }
 }
 ```
 
-## 平台
+`span` 是自然日跨度。省略 `weekend_work` 表示跟随全局；`off`、`saturday`、`both` 分别对应周末休息、周六工作、周末工作。
 
-为 Windows 10 / 11 开发和测试。界面字体使用系统自带的微软雅黑；开机自启、防多开等功能使用 Windows API。其他平台没有测试过。
+</details>
 
-## 开发
+<a name="build"></a>
 
-```bash
-cargo test                 # 132 个测试
-cargo clippy --all-targets
+## 从源码构建
+
+面向 Windows 10 / 11 x64。使用 [Rust](https://rustup.rs/) 的 MSVC 工具链，按当前 `Cargo.lock` 构建需要 **Rust 1.95 或更高版本**。下载预编译版无需安装 Rust。
+
+```powershell
+git clone https://github.com/Emptysky281/waterfall-schedule.git
+cd waterfall-schedule
+cargo build --release --locked
 ```
 
-界面测试用 [egui_kittest](https://crates.io/crates/egui_kittest) 在没有窗口的环境下模拟真实的鼠标、键盘事件，覆盖拖拽、复制、翻页、滚动、撤销、搜索、颜色规则、优先级等交互；开机自启和防多开的测试只使用临时的注册表项和内核对象，不会影响本机设置。
+> **不要把 `target/release` 当成日常数据目录。** 请把 `target/release/waterfall_schedule.exe` 复制到固定文件夹再使用。`cargo clean` 会删除 `target` 下的所有构建产物和放在那里的日程数据。
 
-```
-src/
-├── main.rs             启动、字体、样式
-├── model.rs            数据模型：卡片、日期、颜色规则、移动 / 复制 / 搜索
-├── storage.rs          读写数据文件、每日备份
-├── history.rs          撤销 / 重做
-├── export.rs           Markdown 导出
-├── dates.rs            日期工具和中文格式
-├── theme.rs            界面配色
-├── widgets.rs          卡片组件、取色器、滚动辅助
-├── autostart.rs        开机自启（注册表 Run 项）
-├── single_instance.rs  防多开
-├── window_fix.rs       修复最小化时无法关闭窗口
-└── app/
-    ├── mod.rs          应用状态、拖拽、保存
-    ├── toolbar.rs      工具栏、状态栏、导出
-    ├── days.rs         日期列
-    ├── pool.rs         卡片栏
-    ├── editor.rs       卡片编辑窗口、改日期、日期颜色
-    ├── search.rs       全局搜索
-    ├── settings.rs     设置窗口
-    └── tests.rs        界面测试
+<details>
+<summary>测试、技术栈与源码导航</summary>
+
+```powershell
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-### 依赖
+界面使用 [eframe / egui](https://github.com/emilk/egui) 和 Glow 渲染，日期处理使用 `jiff`，数据读写使用 `serde_json`。`egui_kittest` 在无窗口环境中模拟鼠标和键盘，覆盖拖拽、搜索、框选、跨天布局和周末统计等操作。
 
-[eframe / egui](https://github.com/emilk/egui) 0.38（glow 渲染后端）· [jiff](https://github.com/BurntSushi/jiff)（日期）· [serde_json](https://github.com/serde-rs/json) · [winreg](https://github.com/gentoo90/winreg-rs) · [windows-sys](https://github.com/microsoft/windows-rs)
+| 模块 | 主要职责 |
+| --- | --- |
+| [main.rs](src/main.rs) · [theme.rs](src/theme.rs) · [widgets.rs](src/widgets.rs) | 启动、字体、主题和卡片组件 |
+| [model.rs](src/model.rs) · [dates.rs](src/dates.rs) | 卡片与日期模型、跨天分层、周末统计 |
+| [app/](src/app/) · [界面测试](src/app/tests.rs) | 应用状态、日期列、卡片栏、编辑器、搜索和设置 |
+| [storage.rs](src/storage.rs) · [history.rs](src/history.rs) · [export.rs](src/export.rs) | 保存与备份、撤销与重做、Markdown 导出 |
+| [autostart.rs](src/autostart.rs) · [single_instance.rs](src/single_instance.rs) · [window_fix.rs](src/window_fix.rs) | Windows 自启、单实例和窗口关闭处理 |
+
+</details>
 
 ## 许可证
 
-[MIT](LICENSE)
+[MIT](LICENSE) · [Emptysky281](https://github.com/Emptysky281)
